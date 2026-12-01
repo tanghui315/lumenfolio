@@ -884,12 +884,19 @@ pub(crate) fn read_xlsx_markdown(
             out.push_str("---|");
         }
         out.push('\n');
+        let sheet_hint = if wanted.is_none() {
+            format!("sheet=\"{}\" ", name.replace('"', "\\\""))
+        } else {
+            String::new()
+        };
         let mut rows_emitted = 0usize;
         let mut last_emitted_row: Option<u32> = None;
+        let mut truncated = false;
         for abs_row in window_start_row..=max_row {
             if rows_emitted >= row_limit {
+                truncated = true;
                 out.push_str(&format!(
-                    "\n_[showing rows {}–{} of {}–{}; pass startRow={} for more]_\n",
+                    "\n_[showing rows {}–{} of {}–{}; pass {sheet_hint}startRow={} for more]_\n",
                     window_start_row as usize + 1,
                     last_emitted_row.unwrap_or(window_start_row) as usize + 1,
                     min_row as usize + 1,
@@ -899,12 +906,21 @@ pub(crate) fn read_xlsx_markdown(
                 break;
             }
             if cells_used + width > max_cells {
-                out.push_str(&format!(
-                    "\n_[truncated: {height} rows total; showing rows {}–{}; pass startRow={} for more]_\n",
-                    window_start_row as usize + 1,
-                    last_emitted_row.map(|r| r as usize + 1).unwrap_or(window_start_row as usize),
-                    abs_row as usize + 1,
-                ));
+                truncated = true;
+                if let Some(last_row) = last_emitted_row {
+                    out.push_str(&format!(
+                        "\n_[truncated: {height} rows total; showing rows {}–{}; pass {sheet_hint}startRow={} for more]_\n",
+                        window_start_row as usize + 1,
+                        last_row as usize + 1,
+                        abs_row as usize + 1,
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "\n_[truncated before row {} ({height} rows total); pass {sheet_hint}startRow={} for more]_\n",
+                        abs_row as usize + 1,
+                        abs_row as usize + 1,
+                    ));
+                }
                 break;
             }
             out.push_str(&format!("| {} |", abs_row as usize + 1));
@@ -927,7 +943,7 @@ pub(crate) fn read_xlsx_markdown(
             .formulas()
             .into_iter()
             .filter(|(abs_row, _, _)| {
-                if !is_paginated {
+                if !is_paginated && !truncated {
                     true
                 } else if let Some(end_row) = last_emitted_row {
                     *abs_row >= window_start_row && *abs_row <= end_row
@@ -1001,7 +1017,9 @@ fn resolve_entity(e: &quick_xml::events::BytesRef<'_>) -> Option<String> {
 fn attr_value(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<String> {
     e.attributes().flatten().find_map(|attr| {
         if attr.key.as_ref() == key {
-            attr.unescape_value().ok().map(|value| value.to_string())
+            attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .ok()
+                .map(|value| value.into_owned())
         } else {
             None
         }
@@ -1420,6 +1438,20 @@ mod tests {
         // Page-scoped formula list includes D3/D4, excludes C5.
         assert!(page_md.contains("- D3: =C3*10"), "{page_md}");
         assert!(!page_md.contains("- C5: =SUM(C3:C4)"), "{page_md}");
+
+        // Tight max_cells before even 1 full row emits avoids inverted range & scopes formulas,
+        // and multi-sheet truncation names the exact sheet in its pagination hint.
+        let zero_row_md = read_xlsx_markdown(&path, None, 1, None, None).expect("tight max_cells");
+        assert!(zero_row_md.contains("truncated before row 2"), "{zero_row_md}");
+        assert!(zero_row_md.contains("sheet=\"Data\" startRow=2"), "{zero_row_md}");
+        assert!(!zero_row_md.contains("showing rows"), "{zero_row_md}");
+        assert!(!zero_row_md.contains("**Formulas**"), "{zero_row_md}");
+
+        let one_row_trunc = read_xlsx_markdown(&path, None, 3, Some(3), None).expect("1 row trunc");
+        assert!(one_row_trunc.contains("showing rows 3–3"), "{one_row_trunc}");
+        assert!(one_row_trunc.contains("sheet=\"Data\" startRow=4"), "{one_row_trunc}");
+        assert!(one_row_trunc.contains("- D3: =C3*10"), "{one_row_trunc}");
+        assert!(!one_row_trunc.contains("- C5: =SUM(C3:C4)"), "{one_row_trunc}");
 
         let _ = std::fs::remove_file(&path);
     }

@@ -111,3 +111,19 @@ test('buildPptxDeliverable outputs a valid PPTX ZIP archive with speaker notes a
   const note5Xml = await zip.file('ppt/notesSlides/notesSlide5.xml').async('string')
   assert.match(note5Xml, /Closing thought/)
 })
+
+test('expandPptxSlides and buildPptxDeliverable handle quote slides with omitted title', async () => {
+  const spec = {
+    title: 'Deck Title Should Not Repeat On Quote',
+    slides: [
+      { layout: 'quote', quote: 'Concise pull quote.', attribution: 'Analyst' },
+    ],
+  }
+  const expanded = expandPptxSlides(spec)
+  assert.equal(expanded.length, 1)
+  assert.equal(expanded[0].title, '')
+
+  const bytes = await buildPptxDeliverable(spec)
+  assert.equal(bytes[0], 0x50)
+  assert.equal(bytes[1], 0x4b)
+})

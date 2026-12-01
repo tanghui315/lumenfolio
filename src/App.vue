@@ -799,8 +799,8 @@ async function ensureSessionHistory(session) {
         continuationRequest: null,
         persisted: true,
       }))
+      await loadOfficeProposalStatesForMessages(historyMessages)
       mergeSessionHistoryMessages(session, historyMessages)
-      void loadOfficeProposalStatesForMessages(historyMessages)
       hydrateHistoryRecommendations(session)
       if (session.id === activeSessionId.value) {
         activeCitationId.value = session.messages.flatMap((message) => message.citations || [])[0]?.id || ''
@@ -2105,7 +2105,7 @@ async function openTab(docId) {
 // with no matching active tab). The document itself stays in the sidebar regardless.
 async function selectDoc(docId) {
   // Selecting a document leaves the Trending feed / knowledge graph.
-  if (!(await openTab(docId))) return
+  if (!(await openTab(docId))) return false
   trendingView.value = false
   graphView.value = false
   // Explicit selection (sidebar / tab) retargets the active conversation's focus
@@ -2113,6 +2113,7 @@ async function selectDoc(docId) {
   // go through openTab() directly (handleCitationClick) and intentionally keep the
   // current focus — you can peek at a cited paper without losing the thread.
   void handleSetSessionFocus(docId)
+  return true
 }
 
 // ---- Trending Papers (online discovery) ----
@@ -2520,24 +2521,31 @@ async function handleClearUnfiled() {
 // autosave. Requires the proposal's note to be the one on screen: applying to a
 // document the user isn't looking at would be an invisible edit.
 async function handleApplyNoteEdit(proposal = {}) {
-  const { documentId } = proposal
-  if (documentId && documentId !== selectedDocId.value) {
-    await selectDoc(documentId)
-    await nextTick()
-  }
-  const editor = noteEditorRef.value
-  if (!editor?.applyProposal) {
-    workspaceError.value = ui.value.proposedEditNeedsNote || 'Open the note to apply this edit.'
-    return
-  }
+  let applied = false
   try {
-    await editor.applyProposal(proposal)
-    workspaceError.value = ''
-  } catch (err) {
-    // A precise edit refused to apply because the note moved on under it. Say so
-    // rather than falling back to a whole-note overwrite, which is exactly the
-    // silent data loss precise edits exist to prevent.
-    workspaceError.value = err?.message || String(err)
+    const { documentId } = proposal
+    if (documentId && documentId !== selectedDocId.value) {
+      const switched = await selectDoc(documentId)
+      if (!switched) return
+      await nextTick()
+    }
+    const editor = noteEditorRef.value
+    if (!editor?.applyProposal) {
+      workspaceError.value = ui.value.proposedEditNeedsNote || 'Open the note to apply this edit.'
+      return
+    }
+    try {
+      await editor.applyProposal(proposal)
+      workspaceError.value = ''
+      applied = true
+    } catch (err) {
+      // A precise edit refused to apply because the note moved on under it. Say so
+      // rather than falling back to a whole-note overwrite, which is exactly the
+      // silent data loss precise edits exist to prevent.
+      workspaceError.value = err?.message || String(err)
+    }
+  } finally {
+    proposal?.onDone?.(applied)
   }
 }
 
@@ -2628,6 +2636,7 @@ async function persistOfficeProposalState({
   status,
   backupId = null,
   generatedDocId = null,
+  restoredModified = null,
 }) {
   const cleanTurnId = String(turnId || '').trim()
   const key = `${cleanTurnId}:${eventIndex}`
@@ -2638,6 +2647,7 @@ async function persistOfficeProposalState({
     status,
     backupId: backupId || null,
     generatedDocId: generatedDocId || null,
+    restoredModified: restoredModified ?? null,
     updatedAt: Math.floor(Date.now() / 1000),
   }
   officeProposalStates[key] = record
@@ -2715,6 +2725,13 @@ async function handleApplyOfficeProposal({ proposal, turnId, stateKey } = {}) {
   officeProposalBusyKeys[stateKey] = true
   officeProposalErrors[stateKey] = ''
   try {
+    const priorState = officeProposalStates[stateKey]
+    const targetDoc = allDocs.value.find((item) => item.id === proposal.documentId)
+    const expectedModified = priorState?.restoredModified != null
+      ? priorState.restoredModified
+      : (priorState?.status === 'undone'
+        ? (targetDoc?.modified ?? null)
+        : (proposal.expectedModified ?? null))
     let result = null
     if (proposal.toolName === 'propose_sheet_edit' || proposal.kind === 'sheet_edit' || proposal.kind === 'sheet') {
       const rawOps = Array.isArray(proposal.ops) && proposal.ops.length
@@ -2724,7 +2741,7 @@ async function handleApplyOfficeProposal({ proposal, turnId, stateKey } = {}) {
       result = await invoke('apply_xlsx_patches', {
         documentId: proposal.documentId,
         ops,
-        expectedModified: proposal.expectedModified ?? null,
+        expectedModified,
       })
     } else if (proposal.toolName === 'propose_docx_edit' || proposal.kind === 'docx_edit' || proposal.kind === 'docx') {
       result = await invoke('apply_docx_patches', {
@@ -2734,7 +2751,7 @@ async function handleApplyOfficeProposal({ proposal, turnId, stateKey } = {}) {
           oldText: patch.oldText,
           newText: patch.newText,
         })),
-        expectedModified: proposal.expectedModified ?? null,
+        expectedModified,
       })
     } else {
       throw new Error(`Unsupported office edit proposal: ${proposal.toolName || proposal.kind}`)
@@ -2781,6 +2798,7 @@ async function handleUndoOfficeProposal({ proposal, backupId, turnId, stateKey }
       documentId: proposal.documentId,
       status: 'undone',
       backupId: null,
+      restoredModified: result?.modified ?? null,
     })
     if (proposal.documentId === selectedDocId.value && officeSelected.value) {
       officeExternalConflict.value = null

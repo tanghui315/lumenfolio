@@ -48,6 +48,8 @@ const sheetCanUndoWrite = ref(false)
 // ask in chat" note rather than showing an empty pane.
 const pptxFailed = ref(false)
 let pptxViewer = null
+let renderSeq = 0
+let isUnmounted = false
 
 async function fetchBytes() {
   const bytes = await invoke('read_document_bytes', { docId: props.documentId })
@@ -191,22 +193,35 @@ function applyDocxCitation(quote) {
   if (!host) return
   host.querySelectorAll('.office-cite-hit').forEach((el) => el.classList.remove('office-cite-hit'))
   // Long quotes are truncated head-first with a trailing "..." (truncate_chars in
-  // the RAG layer); that marker is not in the rendered text, so drop it or the
-  // prefix match below can never succeed.
-  // Also strip "[P12 · editable]" / "[P12 · readonly]" prefixes emitted by read_docx_paragraphs.
-  const stripped = String(quote || '').replace(/^\[P\d+(?:\s*·\s*[^\]]+)?\]\s*/i, '')
-  const needle = normalizeText(stripped).replace(/(\.{3}|…)$/, '').trim()
-  if (needle.length < 4) return
+  // the RAG layer); also strip read_docx_paragraphs headers ("### Title ..."),
+  // pagination footers, and per-paragraph markers ("[P12 · body · editable]").
+  const cleanedRaw = String(quote || '')
+    .replace(/^###[^\n]*\n+/, '')
+    .replace(/\n_\[showing[^\n]*\]_\s*$/i, '')
+  const candidateLines = cleanedRaw
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^\[P\d+(?:\s*·\s*[^\]]+)?\]\s*/i, ''))
+    .map((line) => normalizeText(line).replace(/(\.{3}|…)$/, '').trim())
+    .filter((line) => line.length >= 4)
+  const combinedNeedle = normalizeText(candidateLines.join(' '))
+  if (combinedNeedle.length < 4) return
+
   const nodes = Array.from(host.querySelectorAll('p, li, td, th, h1, h2, h3, h4, h5, h6'))
   const scored = nodes
     .map((el) => ({ el, text: normalizeText(el.textContent) }))
     .filter((entry) => entry.text.length > 0)
-  const hit =
-    scored.find((entry) => entry.text === needle)
-    // The quote may be truncated by the retrieval quote cap, so a prefix counts.
-    || scored.find((entry) => entry.text.includes(needle))
-    // Or the block may have merged runs the renderer splits across elements.
-    || scored.find((entry) => entry.text.length > 24 && needle.includes(entry.text))
+
+  const needles = [combinedNeedle, ...candidateLines]
+  let hit = null
+  for (const needle of needles) {
+    hit =
+      scored.find((entry) => entry.text === needle)
+      // The quote may be truncated by the retrieval quote cap, so a prefix counts.
+      || scored.find((entry) => entry.text.includes(needle))
+      // Or the block may have merged runs the renderer splits across elements.
+      || scored.find((entry) => entry.text.length > 24 && needle.includes(entry.text))
+    if (hit) break
+  }
   if (!hit) return
   hit.el.classList.add('office-cite-hit')
   hit.el.scrollIntoView({ block: 'center', behavior: 'smooth' })
@@ -232,6 +247,7 @@ async function applyCitation() {
 }
 
 async function load() {
+  const seq = ++renderSeq
   loading.value = true
   error.value = ''
   actionError.value = ''
@@ -245,10 +261,12 @@ async function load() {
       // OfficeSheetEditor loads paged windows directly via read_xlsx_sheet_window.
       loading.value = false
       await nextTick()
+      if (seq !== renderSeq || isUnmounted) return
       await applyCitation()
       return
     }
     const buffer = await fetchBytes()
+    if (seq !== renderSeq || isUnmounted) return
     if (props.contentType === 'pptx') {
       // Same ordering reason as docx: the host is behind the `v-if="loading"`
       // chain, so drop the flag first to mount it, then render into it.
@@ -256,11 +274,13 @@ async function load() {
       try {
         await renderPptx(buffer)
       } catch (err) {
+        if (seq !== renderSeq || isUnmounted) return
         // A deck we can't lay out is still fully indexed and askable — degrade to
         // the notice instead of an error page.
         console.warn('pptx render failed', err)
         pptxFailed.value = true
       }
+      if (seq !== renderSeq || isUnmounted) return
       if (!pptxFailed.value) await applyCitation()
       return
     }
@@ -270,50 +290,67 @@ async function load() {
       // it (renderDocx awaits nextTick before touching docxHost).
       loading.value = false
       await renderDocx(buffer)
+      if (seq !== renderSeq || isUnmounted) return
     }
     // A cross-document citation click switches tabs, so this component often
     // mounts with a citation already pending — anchor once the render exists.
     await applyCitation()
   } catch (err) {
-    error.value = err?.message || String(err)
+    if (seq === renderSeq && !isUnmounted) {
+      error.value = err?.message || String(err)
+    }
   } finally {
-    loading.value = false
+    if (seq === renderSeq && !isUnmounted) {
+      loading.value = false
+    }
   }
 }
 
 async function reloadFromDisk() {
+  const seq = ++renderSeq
   actionError.value = ''
   if (props.contentType === 'xlsx') {
     await nextTick()
-    await sheetEditorRef.value?.reloadFromDisk?.()
-    return
+    if (seq !== renderSeq || isUnmounted) return false
+    const reloaded = await sheetEditorRef.value?.reloadFromDisk?.()
+    return reloaded !== false
   }
   const scrollEl = props.contentType === 'docx' ? docxScrollEl.value : pptxScrollEl.value
   const prevTop = scrollEl?.scrollTop || 0
   const prevLeft = scrollEl?.scrollLeft || 0
   try {
     const buffer = await fetchBytes()
+    if (seq !== renderSeq || isUnmounted) return false
     error.value = ''
     if (props.contentType === 'docx') {
       await renderDocx(buffer)
+      if (seq !== renderSeq || isUnmounted) return false
     } else if (props.contentType === 'pptx') {
       pptxFailed.value = false
       await nextTick()
+      if (seq !== renderSeq || isUnmounted) return false
       try {
         await renderPptx(buffer)
       } catch (err) {
+        if (seq !== renderSeq || isUnmounted) return false
         console.warn('pptx reload failed', err)
         pptxFailed.value = true
       }
+      if (seq !== renderSeq || isUnmounted) return false
     }
     await nextTick()
+    if (seq !== renderSeq || isUnmounted) return false
     const targetScroll = props.contentType === 'docx' ? docxScrollEl.value : pptxScrollEl.value
     if (targetScroll) {
       targetScroll.scrollTop = prevTop
       targetScroll.scrollLeft = prevLeft
     }
+    return true
   } catch (err) {
-    actionError.value = err?.message || String(err)
+    if (seq === renderSeq && !isUnmounted) {
+      actionError.value = err?.message || String(err)
+    }
+    return false
   }
 }
 
@@ -351,8 +388,8 @@ function handleSheetError(err) {
 }
 
 function handleReloadExternalClick() {
-  void reloadFromDisk().then(() => {
-    emit('reload-external')
+  void reloadFromDisk().then((ok) => {
+    if (ok) emit('reload-external')
   })
 }
 
@@ -375,6 +412,10 @@ function discardChanges() {
 }
 
 async function undoLastWrite() {
+  if (isDirty()) {
+    actionError.value = props.ui?.officeUndoDirtyHint || ''
+    return
+  }
   if (props.contentType === 'xlsx') {
     await sheetEditorRef.value?.undoLastWrite?.()
   }
@@ -387,11 +428,18 @@ defineExpose({
   reloadFromDisk,
 })
 
-onMounted(load)
+onMounted(() => {
+  isUnmounted = false
+  void load()
+})
 watch(() => props.documentId, load)
 // Clicking another citation in the same open document re-anchors without reload.
 watch(() => props.citation, applyCitation)
-onBeforeUnmount(destroyPptxViewer)
+onBeforeUnmount(() => {
+  isUnmounted = true
+  renderSeq += 1
+  destroyPptxViewer()
+})
 </script>
 
 <template>

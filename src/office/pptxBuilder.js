@@ -247,7 +247,7 @@ export function expandPptxSlides(spec) {
     if (layout === 'quote') {
       expanded.push({
         layout: 'quote',
-        title: baseTitle,
+        title: String(slideSpec?.title || '').trim(),
         quote: String(slideSpec?.quote || slideSpec?.text || '').trim(),
         attribution: String(slideSpec?.attribution || slideSpec?.author || '').trim(),
         speakerNotes: notes,

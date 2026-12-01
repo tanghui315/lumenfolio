@@ -216,13 +216,19 @@ function noteEditProposal(message) {
   return null
 }
 
+const applyingEditIds = reactive(new Set())
+
 function applyNoteEdit(proposal) {
-  if (!proposal || appliedEditIds.has(proposal.key)) return
-  appliedEditIds.add(proposal.key)
+  if (!proposal || appliedEditIds.has(proposal.key) || applyingEditIds.has(proposal.key)) return
+  applyingEditIds.add(proposal.key)
   emit('apply-note-edit', {
     documentId: proposal.documentId,
     edits: proposal.edits,
     content: proposal.content,
+    onDone: (applied) => {
+      applyingEditIds.delete(proposal.key)
+      if (applied) appliedEditIds.add(proposal.key)
+    },
   })
 }
 

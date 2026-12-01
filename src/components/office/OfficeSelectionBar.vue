@@ -78,8 +78,10 @@ function inspectSelection() {
   const scrollTop = bounds.scrollTop || 0
 
   const rawLeft = rect.left - boundsRect.left + scrollLeft + rect.width / 2 - BAR_ESTIMATED_WIDTH / 2
-  const maxLeft = Math.max(8, (bounds.clientWidth || boundsRect.width) - BAR_ESTIMATED_WIDTH - 8)
-  const left = Math.max(8, Math.min(rawLeft, maxLeft))
+  const viewWidth = bounds.clientWidth || boundsRect.width
+  const minLeft = scrollLeft + 8
+  const maxLeft = Math.max(minLeft, scrollLeft + viewWidth - BAR_ESTIMATED_WIDTH - 8)
+  const left = Math.max(minLeft, Math.min(rawLeft, maxLeft))
 
   const aboveTop = rect.top - boundsRect.top + scrollTop - 46
   const belowTop = rect.bottom - boundsRect.top + scrollTop + 8
@@ -173,12 +175,14 @@ watch(() => [props.documentId, props.contentType], () => {
 })
 
 onMounted(() => {
+  window.addEventListener('mouseup', onHostPointerOrKeyUp)
   document.addEventListener('mousedown', onDocumentMouseDown)
   document.addEventListener('selectionchange', onSelectionChange)
 })
 
 onBeforeUnmount(() => {
   bindHost(null)
+  window.removeEventListener('mouseup', onHostPointerOrKeyUp)
   document.removeEventListener('mousedown', onDocumentMouseDown)
   document.removeEventListener('selectionchange', onSelectionChange)
   if (copiedTimer) clearTimeout(copiedTimer)

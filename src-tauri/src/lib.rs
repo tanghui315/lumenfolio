@@ -2451,12 +2451,25 @@ fn clear_chat_turns(
             .filter(|value| !value.is_empty())
         {
             conn.execute(
+                "DELETE FROM office_proposal_states
+                 WHERE turn_id = ?1
+                   AND EXISTS(SELECT 1 FROM chat_turns WHERE id = ?1 AND session_id = ?2)",
+                params![turn_id, session_id],
+            )
+            .map_err(|err| format!("Failed to clear proposal states: {err}"))?;
+            conn.execute(
                 "DELETE FROM chat_turns WHERE session_id = ?1 AND id = ?2",
                 params![session_id, turn_id],
             )
             .map_err(|err| format!("Failed to clear chat history: {err}"))?;
         }
     } else {
+        conn.execute(
+            "DELETE FROM office_proposal_states
+             WHERE turn_id IN (SELECT id FROM chat_turns WHERE session_id = ?1)",
+            params![session_id],
+        )
+        .map_err(|err| format!("Failed to clear proposal states: {err}"))?;
         conn.execute(
             "DELETE FROM chat_turns WHERE session_id = ?1",
             params![session_id],
@@ -2876,6 +2889,12 @@ fn delete_chat_session(
     // chat_turns has no foreign key to chat_sessions (its document_id FK is now
     // ON DELETE SET NULL), so deleting a session never cascades to its turns —
     // remove this session's turns explicitly before dropping the session row.
+    conn.execute(
+        "DELETE FROM office_proposal_states
+         WHERE turn_id IN (SELECT id FROM chat_turns WHERE session_id = ?1)",
+        params![session_id],
+    )
+    .map_err(|err| format!("Failed to delete chat session proposal states: {err}"))?;
     conn.execute(
         "DELETE FROM chat_turns WHERE session_id = ?1",
         params![session_id],
@@ -3586,8 +3605,49 @@ async fn run_ask_document(
         })
     };
     let workspace_manifest_text = workspace_manifest.to_prompt_block();
-    let visible_document_id_refs: Vec<&str> = workspace_manifest
-        .document_ids
+    // Retain existing `'pending'` focus / @-referenced documents in the dispatch
+    // allowlist (for example newly created deliverables or just-imported Office files
+    // whose background index has not finished yet) while still excluding nonexistent ids.
+    let existing_pending_selected: Vec<String> = {
+        let conn = database
+            .conn
+            .lock()
+            .map_err(|_| "SQLite lock was poisoned".to_string())?;
+        let mut extras = Vec::new();
+        for cand in std::iter::once(document_id)
+            .filter(|id| !id.is_empty())
+            .chain(reference_document_ids.iter().map(String::as_str))
+        {
+            if workspace_manifest.document_ids.iter().any(|id| id == cand)
+                && workspace_manifest.all_document_ids.iter().any(|id| id == cand)
+            {
+                continue;
+            }
+            if extras.iter().any(|id| id == cand) {
+                continue;
+            }
+            let exists: bool = conn
+                .query_row(
+                    "SELECT 1 FROM documents WHERE id = ?1 LIMIT 1",
+                    params![cand],
+                    |_| Ok(true),
+                )
+                .optional()
+                .map_err(|err| format!("Failed to check selected document existence: {err}"))?
+                .unwrap_or(false);
+            if exists {
+                extras.push(cand.to_string());
+            }
+        }
+        extras
+    };
+    let mut visible_document_ids = workspace_manifest.document_ids.clone();
+    for id in &existing_pending_selected {
+        if !visible_document_ids.contains(id) {
+            visible_document_ids.push(id.clone());
+        }
+    }
+    let visible_document_id_refs: Vec<&str> = visible_document_ids
         .iter()
         .map(String::as_str)
         .collect();
@@ -3601,15 +3661,20 @@ async fn run_ask_document(
     } else {
         workspace_manifest_text.clone()
     };
-    let unified_visible_document_id_refs: Vec<&str> = if library_is_large {
-        workspace_manifest
-            .all_document_ids
-            .iter()
-            .map(String::as_str)
-            .collect()
+    let mut unified_visible_document_ids = if library_is_large {
+        workspace_manifest.all_document_ids.clone()
     } else {
-        visible_document_id_refs.clone()
+        visible_document_ids.clone()
     };
+    for id in &existing_pending_selected {
+        if !unified_visible_document_ids.contains(id) {
+            unified_visible_document_ids.push(id.clone());
+        }
+    }
+    let unified_visible_document_id_refs: Vec<&str> = unified_visible_document_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
 
     let selected_provider_id = input.model_provider_id.as_deref().unwrap_or("").trim();
     let provider_result = providers::resolve_chat_provider(

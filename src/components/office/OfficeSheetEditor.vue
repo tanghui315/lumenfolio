@@ -67,6 +67,7 @@ const redoStack = ref([])
 
 // Active selection & editing
 const activeCell = ref({ row: 1, col: 1 })
+const selectionEndpoints = ref({ r1: 1, c1: 1, r2: 1, c2: 1 })
 const selectionRange = ref({ startRow: 1, startCol: 1, endRow: 1, endCol: 1 })
 const draggingSelection = ref(false)
 const editingCell = ref(null) // { sheet, row, col, draft }
@@ -115,8 +116,9 @@ watch(dirty, (val) => emit('dirty-change', val), { immediate: true })
 watch(saving, (val) => emit('saving-change', val), { immediate: true })
 watch(hasUndoBackup, (val) => emit('can-undo-write-change', val), { immediate: true })
 
-// In-flight window deduplication keyed by `${sheetName}:${rPage},${cPage}`
+// In-flight window deduplication keyed by `${gen}:${sheetName}:${rPage},${cPage}`
 const inFlightWindows = new Map()
+let cacheGeneration = 0
 
 function getSheetCache(sheetName = activeSheet.value) {
   return sheetCaches.value.get(sheetName) || null
@@ -259,9 +261,16 @@ function displayIdxToOrigRow(displayIdx) {
 
 function origRowToDisplayIdx(origRow) {
   if (!viewRowIndices.value) return origRow - 1
-  const idx = viewRowIndices.value.indexOf(origRow)
-  return idx >= 0 ? idx : 0
+  return viewRowIndices.value.indexOf(origRow)
 }
+
+watch(viewRowIndices, (rows) => {
+  if (!rows || !rows.length) return
+  if (!rows.includes(activeCell.value.row)) {
+    const fallbackRow = rows.length > 1 ? rows[1] : rows[0]
+    selectCell(fallbackRow, activeCell.value.col)
+  }
+})
 
 const totalGridHeight = computed(() => effectiveRowCount.value * ROW_HEIGHT)
 const totalGridWidth = computed(() => colWidthsPx.value.totalWidth)
@@ -317,12 +326,40 @@ const visibleCols = computed(() => {
   return out
 })
 
+function buildVisibleCellItem(sheet, cache, r, c, left, top, width, height) {
+  const address = formatCellAddress(r, c)
+  const pending = pendingEdits.value.get(`${sheet}!${address}`)
+  const base = cache?.cells.get(`${r},${c}`)
+  const display = getCellDisplay(sheet, r, c)
+  const hasFormula = Boolean(pending ? (pending.formula || isFormulaInput(pending.value)) : base?.formula)
+  return {
+    key: `${r},${c}`,
+    row: r,
+    col: c,
+    address,
+    left,
+    top,
+    width,
+    height,
+    display,
+    bold: Boolean(base?.bold),
+    italic: Boolean(base?.italic),
+    align: base?.align || '',
+    hasFormula,
+    isDirtyCell: Boolean(pending),
+    isActive: activeCell.value.row === r && activeCell.value.col === c,
+    isSelected: isCellInSelection(r, c),
+    isCited: isCellCited(sheet, r, c),
+  }
+}
+
 const visibleCells = computed(() => {
   const sheet = activeSheet.value
   const cache = currentCache.value
-  const { offsets, widths } = colWidthsPx.value
+  const { offsets } = colWidthsPx.value
   const useMerges = !viewRowIndices.value
   const result = []
+  const renderedMergeAnchors = new Set()
 
   for (const rowItem of visibleRows.value) {
     const r = rowItem.origRow
@@ -334,35 +371,33 @@ const visibleCells = computed(() => {
       let cellWidth = colItem.width
       let cellHeight = ROW_HEIGHT
       if (merge) {
+        renderedMergeAnchors.add(`${merge.startRow},${merge.startCol}`)
         cellWidth = (offsets[merge.endCol + 1] ?? (colItem.left + colItem.width)) - colItem.left
         cellHeight = (merge.endRow - merge.startRow + 1) * ROW_HEIGHT
       }
+      result.push(buildVisibleCellItem(sheet, cache, r, c, colItem.left, rowItem.top, cellWidth, cellHeight))
+    }
+  }
 
-      const address = formatCellAddress(r, c)
-      const pending = pendingEdits.value.get(`${sheet}!${address}`)
-      const base = cache?.cells.get(`${r},${c}`)
-      const display = getCellDisplay(sheet, r, c)
-      const hasFormula = Boolean(pending ? isFormulaInput(pending.value) : base?.formula)
-
-      result.push({
-        key: `${r},${c}`,
-        row: r,
-        col: c,
-        address,
-        left: colItem.left,
-        top: rowItem.top,
-        width: cellWidth,
-        height: cellHeight,
-        display,
-        bold: Boolean(base?.bold),
-        italic: Boolean(base?.italic),
-        align: base?.align || '',
-        hasFormula,
-        isDirtyCell: Boolean(pending),
-        isActive: activeCell.value.row === r && activeCell.value.col === c,
-        isSelected: isCellInSelection(r, c),
-        isCited: isCellCited(sheet, r, c),
-      })
+  // Render merged cells whose top-left anchor scrolled above/left of overscan bounds
+  // while their spanned body still intersects the visible viewport.
+  if (useMerges && cache?.merges?.length) {
+    const visR1 = visibleRowBounds.value.start + 1
+    const visR2 = visibleRowBounds.value.end + 1
+    const visC1 = visibleColBounds.value.start
+    const visC2 = visibleColBounds.value.end
+    for (const merge of cache.merges) {
+      const anchorKey = `${merge.startRow},${merge.startCol}`
+      if (renderedMergeAnchors.has(anchorKey)) continue
+      if (merge.endRow < visR1 || merge.startRow > visR2 || merge.endCol < visC1 || merge.startCol > visC2) {
+        continue
+      }
+      renderedMergeAnchors.add(anchorKey)
+      const left = offsets[merge.startCol] ?? 0
+      const width = (offsets[merge.endCol + 1] ?? (left + DEFAULT_COL_WIDTH)) - left
+      const top = (merge.startRow - 1) * ROW_HEIGHT
+      const height = (merge.endRow - merge.startRow + 1) * ROW_HEIGHT
+      result.push(buildVisibleCellItem(sheet, cache, merge.startRow, merge.startCol, left, top, width, height))
     }
   }
   return result
@@ -398,7 +433,17 @@ const sheetDimensionsLabel = computed(() => {
 
 function isCellInSelection(row, col) {
   const { startRow, startCol, endRow, endCol } = selectionRange.value
-  return row >= startRow && row <= endRow && col >= startCol && col <= endCol
+  if (!viewRowIndices.value) {
+    return row >= startRow && row <= endRow && col >= startCol && col <= endCol
+  }
+  if (col < startCol || col > endCol) return false
+  const dRow = origRowToDisplayIdx(row)
+  if (dRow < 0) return false
+  const { r1, r2 } = selectionEndpoints.value
+  const d1 = origRowToDisplayIdx(r1)
+  const d2 = origRowToDisplayIdx(r2)
+  if (d1 < 0 || d2 < 0) return row === activeCell.value.row
+  return dRow >= Math.min(d1, d2) && dRow <= Math.max(d1, d2)
 }
 
 function isCellCited(sheet, row, col) {
@@ -433,10 +478,28 @@ async function getFormulaEvaluator() {
       ensureLoaded: async (deps) => {
         for (const dep of deps) {
           const targetSheet = dep.sheet || activeSheet.value
-          if (dep.from && dep.to) {
-            await ensureRangeLoaded(targetSheet, dep.from.row || 1, dep.from.col || 1, dep.to.row || 1, dep.to.col || 1)
-          } else if (dep.row != null && dep.col != null) {
-            await ensureCellWindowLoaded(targetSheet, dep.row, dep.col)
+          if (!targetSheet || (sheetNames.value.length && !sheetNames.value.includes(targetSheet))) {
+            continue
+          }
+          try {
+            if (dep.from && dep.to) {
+              const cache = getSheetCache(targetSheet)
+              const maxR = Math.max(1, (cache?.totalRows || 0) + 10, 200)
+              const maxC = Math.max(1, (cache?.totalCols || 0) + 4, 60)
+              const r1 = Math.max(1, Math.min(Number(dep.from.row) || 1, maxR))
+              const c1 = Math.max(1, Math.min(Number(dep.from.col) || 1, maxC))
+              const r2 = Math.max(r1, Math.min(Number(dep.to.row) || r1, maxR))
+              const c2 = Math.max(c1, Math.min(Number(dep.to.col) || c1, maxC))
+              await ensureRangeLoaded(targetSheet, r1, c1, r2, c2)
+            } else if (dep.row != null && dep.col != null) {
+              const r = Number(dep.row)
+              const c = Number(dep.col)
+              if (r >= 1 && r <= 1_048_576 && c >= 1 && c <= 16_384) {
+                await ensureCellWindowLoaded(targetSheet, r, c)
+              }
+            }
+          } catch {
+            // Ignore unreachable cross-sheet/external dependencies during live preview.
           }
         }
       },
@@ -446,11 +509,12 @@ async function getFormulaEvaluator() {
 }
 
 async function fetchWindow(sheetName, rowStart, colStart, { force = false } = {}) {
+  const gen = cacheGeneration
   const targetSheet = sheetName || activeSheet.value || ''
   const rPage = Math.floor((Math.max(1, rowStart) - 1) / WINDOW_ROWS) * WINDOW_ROWS + 1
   const cPage = Math.floor((Math.max(1, colStart) - 1) / WINDOW_COLS) * WINDOW_COLS + 1
   const pageKey = `${rPage},${cPage}`
-  const flightKey = `${targetSheet}:${pageKey}`
+  const flightKey = `${gen}:${targetSheet}:${pageKey}`
 
   const existingCache = sheetCaches.value.get(targetSheet)
   if (!force && existingCache?.loadedPages.has(pageKey)) return existingCache
@@ -467,6 +531,10 @@ async function fetchWindow(sheetName, rowStart, colStart, { force = false } = {}
         colStart: cPage,
         colCount: WINDOW_COLS,
       })
+
+      if (gen !== cacheGeneration) {
+        return getSheetCache(payload?.activeSheet || targetSheet)
+      }
 
       const resolvedName = payload.activeSheet || targetSheet
       if (Array.isArray(payload.sheetNames)) {
@@ -523,15 +591,19 @@ async function fetchWindow(sheetName, rowStart, colStart, { force = false } = {}
       triggerCacheReactivity()
 
       if (uncachedFormulaCells.length) {
-        void evaluateUncachedCells(resolvedName, uncachedFormulaCells)
+        void evaluateUncachedCells(resolvedName, uncachedFormulaCells, gen)
       }
       if (pendingEdits.value.size > 0 && windowFormulaCells.length) {
-        void reevaluateDependentPendingFormulas()
+        void reevaluateDependentPendingFormulas(gen)
       }
       return targetCache
     } finally {
-      inFlightWindows.delete(flightKey)
-      loadingWindow.value = false
+      if (inFlightWindows.get(flightKey) === reqPromise) {
+        inFlightWindows.delete(flightKey)
+      }
+      if (gen === cacheGeneration) {
+        loadingWindow.value = false
+      }
     }
   })()
 
@@ -545,17 +617,25 @@ function shouldOverrideFormulaDisplay(cell, res) {
   return res.error !== '#NAME?' && res.error !== '#ERROR!'
 }
 
-async function evaluateUncachedCells(sheet, cells) {
+async function evaluateUncachedCells(sheet, cells, gen = cacheGeneration) {
   try {
     const evaluator = await getFormulaEvaluator()
+    if (gen !== cacheGeneration) return
     const nextMap = new Map(evaluatedDiskFormulas.value)
     for (const cell of cells) {
-      const res = await evaluator.evaluate(cell.formula, { row: cell.row, col: cell.col, sheet })
-      if (shouldOverrideFormulaDisplay(cell, res)) {
-        nextMap.set(`${sheet}!${cell.row},${cell.col}`, res.displayValue)
+      try {
+        const res = await evaluator.evaluate(cell.formula, { row: cell.row, col: cell.col, sheet })
+        if (gen !== cacheGeneration) return
+        if (shouldOverrideFormulaDisplay(cell, res)) {
+          nextMap.set(`${sheet}!${cell.row},${cell.col}`, res.displayValue)
+        }
+      } catch {
+        // Skip failing formula cell.
       }
     }
-    evaluatedDiskFormulas.value = nextMap
+    if (gen === cacheGeneration) {
+      evaluatedDiskFormulas.value = nextMap
+    }
   } catch {
     // Formula preview errors are non-fatal for table display.
   }
@@ -582,11 +662,22 @@ async function ensureRangeLoaded(sheet, startRow, startCol, endRow, endCol) {
 async function ensureVisibleWindowsLoaded() {
   const sheet = activeSheet.value
   if (!sheet) return
-  const r1 = Math.max(1, visibleRows.value[0]?.origRow || 1)
-  const r2 = Math.max(r1, visibleRows.value[visibleRows.value.length - 1]?.origRow || r1)
   const c1 = visibleColBounds.value.start
   const c2 = visibleColBounds.value.end
-  await ensureRangeLoaded(sheet, r1, c1, r2, c2)
+  if (!viewRowIndices.value) {
+    const r1 = Math.max(1, visibleRows.value[0]?.origRow || 1)
+    const r2 = Math.max(r1, visibleRows.value[visibleRows.value.length - 1]?.origRow || r1)
+    await ensureRangeLoaded(sheet, r1, c1, r2, c2)
+    return
+  }
+  const rowPages = new Set(
+    visibleRows.value.map((item) => Math.floor((Math.max(1, item.origRow) - 1) / WINDOW_ROWS) * WINDOW_ROWS + 1),
+  )
+  if (!rowPages.size) rowPages.add(1)
+  const colTiles = computeWindowTiles(1, c1, 1, c2, WINDOW_ROWS, WINDOW_COLS)
+  await Promise.all(
+    [...rowPages].flatMap((rStart) => colTiles.map((ct) => fetchWindow(sheet, rStart, ct.colStart))),
+  )
 }
 
 async function refreshBackupAvailability() {
@@ -599,6 +690,8 @@ async function refreshBackupAvailability() {
 }
 
 async function loadInitial({ preserveSheet = false } = {}) {
+  const gen = ++cacheGeneration
+  inFlightWindows.clear()
   loading.value = true
   loadError.value = ''
   formulaEvaluator = null
@@ -616,16 +709,22 @@ async function loadInitial({ preserveSheet = false } = {}) {
 
   try {
     await fetchWindow(preserveSheet ? activeSheet.value : '', 1, 1, { force: true })
+    if (gen !== cacheGeneration) return
     await refreshBackupAvailability()
+    if (gen !== cacheGeneration) return
     syncFormulaBarFromActiveCell()
     if (props.citation?.documentId === props.documentId && props.citation?.quote) {
       await applyCitation(props.citation)
     }
   } catch (err) {
-    loadError.value = err?.message || String(err)
-    emit('error', loadError.value)
+    if (gen === cacheGeneration) {
+      loadError.value = err?.message || String(err)
+      emit('error', loadError.value)
+    }
   } finally {
-    loading.value = false
+    if (gen === cacheGeneration) {
+      loading.value = false
+    }
   }
 }
 
@@ -665,6 +764,7 @@ function selectCell(row, col, { extend = false } = {}) {
   const r = Math.max(1, Math.min(row, displayRowCount.value))
   const c = Math.max(1, Math.min(col, displayColCount.value))
   if (extend) {
+    selectionEndpoints.value = { r1: activeCell.value.row, c1: activeCell.value.col, r2: r, c2: c }
     selectionRange.value = {
       startRow: Math.min(activeCell.value.row, r),
       startCol: Math.min(activeCell.value.col, c),
@@ -673,6 +773,7 @@ function selectCell(row, col, { extend = false } = {}) {
     }
   } else {
     activeCell.value = { row: r, col: c }
+    selectionEndpoints.value = { r1: r, c1: c, r2: r, c2: c }
     selectionRange.value = { startRow: r, startCol: c, endRow: r, endCol: c }
   }
 }
@@ -707,8 +808,9 @@ function startInlineEdit(row, col, initialValue = null) {
   editingCell.value = { sheet, row, col, draft: String(current ?? '') }
   formulaBarDraft.value = editingCell.value.draft
   void nextTick(() => {
-    inlineInputRef.value?.focus?.()
-    if (initialValue === null) inlineInputRef.value?.select?.()
+    const inputEl = Array.isArray(inlineInputRef.value) ? inlineInputRef.value[0] : inlineInputRef.value
+    inputEl?.focus?.()
+    if (initialValue === null) inputEl?.select?.()
   })
 }
 
@@ -735,11 +837,17 @@ async function applyCellMutation(sheet, row, col, nextValue, { recordUndo = true
   } else {
     let displayValue = normalizedNext
     let cachedValue
-    if (isFormulaInput(normalizedNext)) {
-      const evaluator = await getFormulaEvaluator()
-      const res = await evaluator.evaluate(normalizedNext, { row, col, sheet })
-      displayValue = res.displayValue
-      cachedValue = res.cachedValue
+    const isFormula = isFormulaInput(normalizedNext)
+    if (isFormula) {
+      try {
+        const evaluator = await getFormulaEvaluator()
+        const res = await evaluator.evaluate(normalizedNext, { row, col, sheet })
+        displayValue = res.displayValue
+        cachedValue = res.cachedValue
+      } catch {
+        displayValue = normalizedNext
+        cachedValue = undefined
+      }
     }
     nextPending.set(key, {
       sheet,
@@ -747,6 +855,7 @@ async function applyCellMutation(sheet, row, col, nextValue, { recordUndo = true
       row,
       col,
       value: normalizedNext,
+      formula: isFormula ? normalizedNext : '',
       cachedValue,
       displayValue,
     })
@@ -757,7 +866,8 @@ async function applyCellMutation(sheet, row, col, nextValue, { recordUndo = true
   syncFormulaBarFromActiveCell()
 }
 
-async function reevaluateDependentPendingFormulas() {
+async function reevaluateDependentPendingFormulas(gen = cacheGeneration) {
+  if (gen !== cacheGeneration) return
   const entries = [...pendingEdits.value.entries()].filter(([, entry]) => isFormulaInput(entry.value))
   const hasAnyPending = pendingEdits.value.size > 0
   if (!hasAnyPending) {
@@ -767,14 +877,28 @@ async function reevaluateDependentPendingFormulas() {
     if (evaluatedDiskFormulas.value.size === 0) return
   }
 
-  const evaluator = await getFormulaEvaluator()
+  let evaluator = null
+  try {
+    evaluator = await getFormulaEvaluator()
+  } catch {
+    return
+  }
+  if (gen !== cacheGeneration) return
+
   if (entries.length) {
     const nextPending = new Map(pendingEdits.value)
     for (const [key, entry] of entries) {
-      const res = await evaluator.evaluate(entry.value, { row: entry.row, col: entry.col, sheet: entry.sheet })
-      nextPending.set(key, { ...entry, displayValue: res.displayValue, cachedValue: res.cachedValue })
+      try {
+        const res = await evaluator.evaluate(entry.value, { row: entry.row, col: entry.col, sheet: entry.sheet })
+        if (gen !== cacheGeneration) return
+        nextPending.set(key, { ...entry, displayValue: res.displayValue, cachedValue: res.cachedValue })
+      } catch {
+        // Keep existing display value if dependent preview fails.
+      }
     }
-    pendingEdits.value = nextPending
+    if (gen === cacheGeneration) {
+      pendingEdits.value = nextPending
+    }
   }
 
   const nextLive = new Map()
@@ -782,19 +906,26 @@ async function reevaluateDependentPendingFormulas() {
   for (const [sheetName, cache] of sheetCaches.value.entries()) {
     const formulaCells = [...cache.cells.values()].filter((c) => c.formula)
     for (const cell of formulaCells) {
-      const res = await evaluator.evaluate(cell.formula, { row: cell.row, col: cell.col, sheet: sheetName })
-      if (!shouldOverrideFormulaDisplay(cell, res)) continue
-      const key = `${sheetName}!${cell.row},${cell.col}`
-      if (hasAnyPending) {
-        nextLive.set(key, res.displayValue)
-      }
-      if (!cell.displayValue) {
-        nextUncached.set(key, res.displayValue)
+      try {
+        const res = await evaluator.evaluate(cell.formula, { row: cell.row, col: cell.col, sheet: sheetName })
+        if (gen !== cacheGeneration) return
+        if (!shouldOverrideFormulaDisplay(cell, res)) continue
+        const key = `${sheetName}!${cell.row},${cell.col}`
+        if (hasAnyPending) {
+          nextLive.set(key, res.displayValue)
+        }
+        if (!cell.displayValue) {
+          nextUncached.set(key, res.displayValue)
+        }
+      } catch {
+        // Skip failing formula preview.
       }
     }
   }
-  liveFormulaOverrides.value = nextLive
-  evaluatedDiskFormulas.value = nextUncached
+  if (gen === cacheGeneration) {
+    liveFormulaOverrides.value = nextLive
+    evaluatedDiskFormulas.value = nextUncached
+  }
 }
 
 function enqueueCommit(promise) {
@@ -860,7 +991,8 @@ function commitFormulaBar({ keepFocus = false } = {}) {
 
 async function commitInlineAndMoveDown(row, col) {
   await commitInlineEdit()
-  const nextIdx = Math.min(effectiveRowCount.value - 1, origRowToDisplayIdx(row) + 1)
+  const curIdx = origRowToDisplayIdx(row)
+  const nextIdx = Math.min(effectiveRowCount.value - 1, (curIdx >= 0 ? curIdx : 0) + 1)
   selectCell(displayIdxToOrigRow(nextIdx), col)
 }
 
@@ -869,22 +1001,26 @@ async function commitInlineAndMoveRight(row, col) {
   selectCell(row, Math.min(displayColCount.value, col + 1))
 }
 
-async function undoLocal() {
-  if (!undoStack.value.length) return
-  const action = undoStack.value.pop()
-  redoStack.value.push(action)
-  await applyCellMutation(action.sheet, action.row, action.col, action.prevValue, { recordUndo: false })
+function undoLocal() {
+  return enqueueCommit(async () => {
+    if (!undoStack.value.length) return
+    const action = undoStack.value.pop()
+    redoStack.value.push(action)
+    await applyCellMutation(action.sheet, action.row, action.col, action.prevValue, { recordUndo: false })
+  })
 }
 
-async function redoLocal() {
-  if (!redoStack.value.length) return
-  const action = redoStack.value.pop()
-  undoStack.value.push(action)
-  await applyCellMutation(action.sheet, action.row, action.col, action.nextValue, { recordUndo: false })
+function redoLocal() {
+  return enqueueCommit(async () => {
+    if (!redoStack.value.length) return
+    const action = redoStack.value.pop()
+    undoStack.value.push(action)
+    await applyCellMutation(action.sheet, action.row, action.col, action.nextValue, { recordUndo: false })
+  })
 }
 
 async function toggleColumnSort(col) {
-  await preloadForViewTransform()
+  await preloadForViewTransform(col)
   if (sortState.value.col !== col) {
     sortState.value = { col, dir: 'asc' }
   } else if (sortState.value.dir === 'asc') {
@@ -900,8 +1036,9 @@ async function applyColumnFilter() {
     filterState.value = { col: 0, query: '' }
     return
   }
-  await preloadForViewTransform()
-  filterState.value = { col: activeCell.value.col || 1, query }
+  const col = activeCell.value.col || 1
+  await preloadForViewTransform(col)
+  filterState.value = { col, query }
 }
 
 function clearViewSortAndFilter() {
@@ -910,11 +1047,14 @@ function clearViewSortAndFilter() {
   filterInputDraft.value = ''
 }
 
-async function preloadForViewTransform() {
+async function preloadForViewTransform(targetCol = 0) {
   const cache = currentCache.value
   if (!cache) return
   const maxR = Math.min(cache.totalRows || 0, MAX_VIEW_FILTER_ROWS)
-  const maxC = Math.min(cache.totalCols || 0, WINDOW_COLS)
+  const maxC = Math.min(
+    cache.totalCols || 0,
+    Math.max(WINDOW_COLS, targetCol || 0, sortState.value.col || 0, filterState.value.col || 0, activeCell.value.col || 0),
+  )
   if (maxR > 0 && maxC > 0) {
     await ensureRangeLoaded(activeSheet.value, 1, 1, maxR, maxC)
   }
@@ -924,13 +1064,35 @@ async function askSelection() {
   const sheet = activeSheet.value
   if (!sheet) return
   const { startRow, startCol, endRow, endCol } = selectionRange.value
-  await ensureRangeLoaded(sheet, startRow, startCol, endRow, endCol)
+  let selectedRowIndices = null
+  if (viewRowIndices.value) {
+    const { r1, r2 } = selectionEndpoints.value
+    const d1 = origRowToDisplayIdx(r1)
+    const d2 = origRowToDisplayIdx(r2)
+    if (d1 >= 0 && d2 >= 0) {
+      selectedRowIndices = viewRowIndices.value.slice(Math.min(d1, d2), Math.max(d1, d2) + 1)
+    } else if (viewRowIndices.value.includes(activeCell.value.row)) {
+      selectedRowIndices = [activeCell.value.row]
+    }
+  }
+  if (selectedRowIndices?.length) {
+    const rowPages = new Set(
+      selectedRowIndices.map((origR) => Math.floor((Math.max(1, origR) - 1) / WINDOW_ROWS) * WINDOW_ROWS + 1),
+    )
+    const colTiles = computeWindowTiles(1, startCol, 1, endCol, WINDOW_ROWS, WINDOW_COLS)
+    await Promise.all(
+      [...rowPages].flatMap((rStart) => colTiles.map((ct) => fetchWindow(sheet, rStart, ct.colStart))),
+    )
+  } else {
+    await ensureRangeLoaded(sheet, startRow, startCol, endRow, endCol)
+  }
   const formatted = formatSelectionAsMarkdown({
     sheetName: sheet,
     startRow,
     startCol,
     endRow,
     endCol,
+    rowIndices: selectedRowIndices,
     getCellDisplay: (r, c) => getCellDisplay(sheet, r, c),
   })
   emit('ask-selection', {
@@ -948,7 +1110,7 @@ async function askSelection() {
 async function scrollToCell(row, col, { center = true } = {}) {
   const el = viewportRef.value
   if (!el) return
-  const displayIdx = origRowToDisplayIdx(row)
+  const displayIdx = Math.max(0, origRowToDisplayIdx(row))
   const { offsets, widths } = colWidthsPx.value
   const cellTop = displayIdx * ROW_HEIGHT
   const cellLeft = offsets[col] ?? 0
@@ -971,7 +1133,7 @@ async function scrollToCell(row, col, { center = true } = {}) {
 async function ensureCellVisible(row, col) {
   const el = viewportRef.value
   if (!el) return
-  const displayIdx = origRowToDisplayIdx(row)
+  const displayIdx = Math.max(0, origRowToDisplayIdx(row))
   const { offsets, widths } = colWidthsPx.value
   const cellTop = displayIdx * ROW_HEIGHT
   const cellBottom = cellTop + ROW_HEIGHT
@@ -1029,12 +1191,16 @@ function onGridKeydown(event) {
   const { row, col } = activeCell.value
   if (event.key === 'ArrowUp') {
     event.preventDefault()
-    const nextRow = displayIdxToOrigRow(Math.max(0, origRowToDisplayIdx(row) - 1))
+    const curIdx = origRowToDisplayIdx(row)
+    const nextRow = displayIdxToOrigRow(curIdx >= 0 ? Math.max(0, curIdx - 1) : 0)
     selectCell(nextRow, col)
     void ensureCellVisible(nextRow, col)
   } else if (event.key === 'ArrowDown') {
     event.preventDefault()
-    const nextRow = displayIdxToOrigRow(Math.min(effectiveRowCount.value - 1, origRowToDisplayIdx(row) + 1))
+    const curIdx = origRowToDisplayIdx(row)
+    const nextRow = displayIdxToOrigRow(
+      curIdx >= 0 ? Math.min(effectiveRowCount.value - 1, curIdx + 1) : 0,
+    )
     selectCell(nextRow, col)
     void ensureCellVisible(nextRow, col)
   } else if (event.key === 'ArrowLeft') {
@@ -1052,7 +1218,8 @@ function onGridKeydown(event) {
     startInlineEdit(row, col)
   } else if (event.key === 'Backspace' || event.key === 'Delete') {
     event.preventDefault()
-    void applyCellMutation(activeSheet.value, row, col, '')
+    const sheet = activeSheet.value
+    void enqueueCommit(applyCellMutation(sheet, row, col, ''))
   } else if (event.key.length === 1 && !event.metaKey && !event.ctrlKey && !event.altKey) {
     event.preventDefault()
     startInlineEdit(row, col, event.key)
@@ -1079,12 +1246,20 @@ function discardChanges() {
 }
 
 async function flushSave() {
-  await commitInlineEdit()
-  if (formulaBarEditTarget.value || hasUncommittedFormulaBarEdit.value) {
-    await commitFormulaBar()
+  try {
+    await commitInlineEdit()
+    if (formulaBarEditTarget.value || hasUncommittedFormulaBarEdit.value) {
+      await commitFormulaBar()
+    }
+    await activeCommitPromise
+  } catch (err) {
+    const message = err?.message || String(err)
+    loadError.value = message
+    emit('error', message)
+    return false
   }
-  await activeCommitPromise
-  if (!dirty.value || saving.value) return false
+  if (saving.value) return false
+  if (!dirty.value) return true
   saving.value = true
   loadError.value = ''
   try {
@@ -1142,6 +1317,8 @@ async function undoLastWrite() {
 }
 
 async function reloadFromDisk({ keepScroll = true } = {}) {
+  const gen = ++cacheGeneration
+  inFlightWindows.clear()
   const prevTop = viewportRef.value?.scrollTop || 0
   const prevLeft = viewportRef.value?.scrollLeft || 0
   const prevSheet = activeSheet.value
@@ -1150,15 +1327,38 @@ async function reloadFromDisk({ keepScroll = true } = {}) {
   sheetCaches.value = new Map()
   evaluatedDiskFormulas.value = new Map()
   liveFormulaOverrides.value = new Map()
-  await fetchWindow(prevSheet, 1, 1, { force: true })
-  await refreshBackupAvailability()
-  if (keepScroll && viewportRef.value) {
-    await nextTick()
-    viewportRef.value.scrollTop = prevTop
-    viewportRef.value.scrollLeft = prevLeft
-    scrollTop.value = prevTop
-    scrollLeft.value = prevLeft
-    await ensureVisibleWindowsLoaded()
+  try {
+    try {
+      await fetchWindow(prevSheet, 1, 1, { force: true })
+    } catch (err) {
+      if (prevSheet) {
+        // Active sheet may have been renamed or removed externally; fall back cleanly.
+        activeSheet.value = ''
+        await fetchWindow('', 1, 1, { force: true })
+      } else {
+        throw err
+      }
+    }
+    if (gen !== cacheGeneration) return false
+    await refreshBackupAvailability()
+    if (gen !== cacheGeneration) return false
+    if (keepScroll && viewportRef.value) {
+      await nextTick()
+      if (gen !== cacheGeneration) return false
+      viewportRef.value.scrollTop = prevTop
+      viewportRef.value.scrollLeft = prevLeft
+      scrollTop.value = prevTop
+      scrollLeft.value = prevLeft
+      await ensureVisibleWindowsLoaded()
+    }
+    return true
+  } catch (err) {
+    if (gen === cacheGeneration) {
+      const message = err?.message || String(err)
+      loadError.value = message
+      emit('error', message)
+    }
+    return false
   }
 }
 
@@ -1214,6 +1414,8 @@ defineExpose({
 })
 
 watch(() => props.documentId, () => {
+  cacheGeneration += 1
+  inFlightWindows.clear()
   discardChanges()
   void loadInitial({ preserveSheet: false })
 })

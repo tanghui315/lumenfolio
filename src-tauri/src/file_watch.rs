@@ -14,7 +14,7 @@
 //!   `document_index::enqueue_document_reindex`.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::ErrorKind,
     path::{Component, Path, PathBuf},
@@ -239,6 +239,15 @@ impl OfficeWatchState {
         }
     }
 
+    pub(crate) fn clear_suppression(&self, document_id: &str) {
+        let doc_id = document_id.trim();
+        if let Ok(mut guard) = self.inner.data.lock() {
+            if let Some(entry) = guard.watched.get_mut(doc_id) {
+                entry.suppress_until = None;
+            }
+        }
+    }
+
     pub(crate) fn update_baseline(
         &self,
         document_id: &str,
@@ -251,11 +260,19 @@ impl OfficeWatchState {
             if let Some(entry) = guard.watched.get_mut(doc_id) {
                 entry.baseline_size = file_size;
                 entry.baseline_modified = modified;
-                if let Some(duration) = suppress_duration {
-                    entry.suppress_until = Some(Instant::now() + duration);
-                }
+                entry.suppress_until = suppress_duration.map(|d| Instant::now() + d);
             }
         }
+    }
+
+    pub(crate) fn find_doc_id_by_path(&self, path: &Path) -> Option<String> {
+        let norm = normalize_path_for_compare(path);
+        let guard = self.inner.data.lock().ok()?;
+        guard
+            .watched
+            .values()
+            .find(|entry| entry.normalized_path == norm)
+            .map(|entry| entry.document_id.clone())
     }
 
     #[cfg(test)]
@@ -304,8 +321,17 @@ pub(crate) fn suppress_document_watch(app: &tauri::AppHandle, document_id: &str)
     }
 }
 
-/// Update watched baseline and refresh self-write suppression after an internal
-/// atomic write completes.
+/// Clear an armed self-write suppression if an internal write aborted before
+/// replacing the target file.
+pub(crate) fn clear_document_watch_suppression(app: &tauri::AppHandle, document_id: &str) {
+    if let Some(watch) = app.try_state::<OfficeWatchState>() {
+        watch.clear_suppression(document_id);
+    }
+}
+
+/// Update watched baseline and clear the temporary pre-write suppression after
+/// an internal atomic write completes so subsequent rapid external edits are still
+/// detected while delayed FSEvents for this write match the updated baseline.
 pub(crate) fn record_internal_write(
     app: &tauri::AppHandle,
     document_id: &str,
@@ -313,13 +339,16 @@ pub(crate) fn record_internal_write(
     modified: u64,
 ) {
     if let Some(watch) = app.try_state::<OfficeWatchState>() {
-        watch.update_baseline(
-            document_id,
-            file_size,
-            modified,
-            Some(SELF_WRITE_SUPPRESS_DURATION),
-        );
+        watch.update_baseline(document_id, file_size, modified, None);
     }
+}
+
+pub(crate) fn find_watched_document_id_by_path(
+    app: &tauri::AppHandle,
+    path: &Path,
+) -> Option<String> {
+    app.try_state::<OfficeWatchState>()
+        .and_then(|watch| watch.find_doc_id_by_path(path))
 }
 
 /// Unwatch helper intended for `delete_document` in `lib.rs`.
@@ -528,18 +557,50 @@ async fn run_event_loop(inner: Arc<WatchStateInner>, mut rx: mpsc::UnboundedRece
         if matches!(event.kind, EventKind::Access(_)) {
             continue;
         }
+        // Pre-filter candidate paths by watched filename without holding the mutex
+        // across blocking `fs::canonicalize()` calls.
+        let watched_names: HashSet<String> = {
+            let Ok(guard) = inner.data.lock() else {
+                continue;
+            };
+            guard
+                .watched
+                .values()
+                .filter_map(|entry| {
+                    entry
+                        .raw_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.to_ascii_lowercase())
+                })
+                .collect()
+        };
+        if watched_names.is_empty() {
+            continue;
+        }
+        let candidate_norms: Vec<String> = event
+            .paths
+            .iter()
+            .filter(|path| !is_ignored_watch_path(path))
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| watched_names.contains(&n.to_ascii_lowercase()))
+            })
+            .map(|path| normalize_path_for_compare(path))
+            .collect();
+        if candidate_norms.is_empty() {
+            continue;
+        }
+
         let matched_docs: Vec<(String, u64)> = {
             let Ok(mut guard) = inner.data.lock() else {
                 continue;
             };
             let mut hits = Vec::new();
-            for path in &event.paths {
-                if is_ignored_watch_path(path) {
-                    continue;
-                }
-                let norm = normalize_path_for_compare(path);
+            for norm in &candidate_norms {
                 for entry in guard.watched.values_mut() {
-                    if entry.normalized_path == norm {
+                    if &entry.normalized_path == norm {
                         entry.debounce_gen = entry.debounce_gen.wrapping_add(1);
                         hits.push((entry.document_id.clone(), entry.debounce_gen));
                     }
@@ -762,7 +823,11 @@ pub(crate) fn normalize_path_str_for_compare(raw: &str, fold_case: bool) -> Stri
     } else {
         raw.to_string()
     };
-    let normalized = if stripped.contains('\\') && !stripped.contains('/') {
+    let is_windows_shape = cfg!(target_os = "windows")
+        || stripped.starts_with(r"\\")
+        || (stripped.as_bytes().get(1) == Some(&b':')
+            && stripped.as_bytes().first().is_some_and(u8::is_ascii_alphabetic));
+    let normalized = if is_windows_shape || (stripped.contains('\\') && !stripped.contains('/')) {
         stripped.replace('\\', "/")
     } else {
         stripped
@@ -827,6 +892,9 @@ mod tests {
 
         let unc = normalize_path_str_for_compare(r"\\?\UNC\server\share\File.docx", true);
         assert_eq!(unc, "//server/share/file.docx");
+
+        let mixed = normalize_path_str_for_compare(r"C:\Users/Alice\Doc.XLSX", true);
+        assert_eq!(mixed, "c:/users/alice/doc.xlsx");
     }
 
     #[tokio::test]
@@ -902,6 +970,22 @@ mod tests {
         let guard = state.inner.data.lock().unwrap();
         let entry = guard.watched.get("doc-1").unwrap();
         assert_eq!(entry.baseline_size, b"updated-content-longer".len() as u64);
+        drop(guard);
+
+        // After update_baseline(..., None), rapid external modifications must NOT be swallowed.
+        state.update_baseline(
+            "doc-1",
+            b"updated-content-longer".len() as u64,
+            meta0.modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_secs(),
+            None,
+        );
+        fs::write(&file, b"external-change-right-after-save").unwrap();
+        {
+            let mut guard = state.inner.data.lock().unwrap();
+            guard.watched.get_mut("doc-1").unwrap().debounce_gen = 2;
+        }
+        handle_debounced_change(Arc::clone(&state.inner), "doc-1".to_string(), 2).await;
+        assert_eq!(sink.events.lock().unwrap().len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

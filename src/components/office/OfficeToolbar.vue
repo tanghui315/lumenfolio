@@ -84,7 +84,8 @@ const externalMessage = computed(() => {
           v-if="canUndoWrite"
           type="button"
           class="office-tb-btn"
-          :disabled="saving"
+          :disabled="saving || isDirty"
+          :title="isDirty ? ui.officeUndoDirtyHint : ''"
           v-bind="testAttrs('office-undo-write-btn')"
           @click="emit('undo-write')"
         >{{ ui.officeUndoWrite }}</button>

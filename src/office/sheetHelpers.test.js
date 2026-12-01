@@ -185,3 +185,34 @@ test('computeViewRowOrder sorts numerically and filters while pinning row 1 head
 
   assert.equal(computeViewRowOrder({ totalRows: 4, getCellDisplay }), null)
 })
+
+test('formatSelectionAsMarkdown supports explicit rowIndices for filtered/sorted views', () => {
+  const grid = {
+    '1,1': 'Name',
+    '1,2': 'Score',
+    '2,1': 'Alice',
+    '2,2': '20',
+    '3,1': 'Bob',
+    '3,2': '100',
+    '4,1': 'Cara',
+    '4,2': '50',
+  }
+  const result = formatSelectionAsMarkdown({
+    sheetName: 'Sheet1',
+    startRow: 2,
+    startCol: 1,
+    endRow: 4,
+    endCol: 2,
+    rowIndices: [4, 2],
+    getCellDisplay: (r, c) => grid[`${r},${c}`] || '',
+  })
+  assert.equal(
+    result.markdown,
+    [
+      '| # | A | B |',
+      '|---|---|---|',
+      '| 4 | Cara | 50 |',
+      '| 2 | Alice | 20 |',
+    ].join('\n'),
+  )
+})

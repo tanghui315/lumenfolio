@@ -65,6 +65,15 @@ pub(crate) fn set_deliverables_dir(
     let trimmed = dir.trim().to_string();
     if !trimmed.is_empty() {
         let candidate = Path::new(&trimmed);
+        if !candidate.is_absolute() {
+            return Err("Deliverables directory path must be absolute.".to_string());
+        }
+        if candidate
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+        {
+            return Err("Deliverables directory path must not contain '..'.".to_string());
+        }
         if candidate.is_file() {
             return Err(format!(
                 "Cannot use '{}' as deliverables folder because it is a file.",
@@ -132,12 +141,21 @@ pub(crate) async fn pick_deliverables_save_path(
 // Deliverable specs & builders
 // ---------------------------------------------------------------------------
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct XlsxDeliverableSpec {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub sheets: Vec<XlsxDeliverableSheet>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub sources: Vec<String>,
 }
 
@@ -145,9 +163,9 @@ pub(crate) struct XlsxDeliverableSpec {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct XlsxDeliverableSheet {
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub columns: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub rows: Vec<Vec<serde_json::Value>>,
 }
 
@@ -158,9 +176,9 @@ pub(crate) struct DocxDeliverableSpec {
     pub title: Option<String>,
     #[serde(default)]
     pub subtitle: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub sections: Vec<DocxDeliverableSection>,
-    #[serde(default, alias = "sources")]
+    #[serde(default, alias = "sources", deserialize_with = "deserialize_null_default")]
     pub references: Vec<String>,
 }
 
@@ -171,9 +189,9 @@ pub(crate) struct DocxDeliverableSection {
     pub heading: Option<String>,
     #[serde(default)]
     pub level: Option<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub paragraphs: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub bullets: Vec<String>,
     #[serde(default)]
     pub table: Option<DocxDeliverableTable>,
@@ -184,9 +202,9 @@ pub(crate) struct DocxDeliverableSection {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DocxDeliverableTable {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub columns: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub rows: Vec<Vec<serde_json::Value>>,
 }
 
@@ -910,45 +928,109 @@ fn build_docx_table(columns: &[String], rows: &[Vec<String>]) -> Table {
     Table::new(table_rows).width(9000, WidthType::Dxa)
 }
 
-/// Convert `[[Target|alias]]` -> `alias`, `[[Target]]` -> `Target`, and
-/// `[label](url)` -> `label`.
-pub(crate) fn strip_wikilinks(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(open) = rest.find("[[") {
-        out.push_str(&rest[..open]);
-        let after_open = &rest[open + 2..];
-        if let Some(close) = after_open.find("]]") {
-            let inner = &after_open[..close];
-            let display = inner
-                .split_once('|')
-                .map(|(_, alias)| alias.trim())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| inner.trim());
-            out.push_str(display);
-            rest = &after_open[close + 2..];
-        } else {
-            out.push_str("[[");
-            rest = after_open;
+fn find_balanced_paren_end(after_open: &str) -> Option<usize> {
+    let bytes = after_open.as_bytes();
+    let mut depth = 1usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
         }
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
     }
-    out.push_str(rest);
-    strip_markdown_links(&out)
+    None
 }
 
-fn strip_markdown_links(input: &str) -> String {
+fn find_closing_bracket(after_open: &str) -> Option<usize> {
+    let bytes = after_open.as_bytes();
+    let mut depth = 1usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        match bytes[i] {
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Convert `[[Target|alias]]` -> `alias`, `[[Target]]` -> `Target`,
+/// `![alt](url)` -> `alt`, and `[label](url)` -> `label`, while keeping
+/// inline `` `code` `` spans untouched.
+pub(crate) fn strip_wikilinks(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0usize;
+
     while i < bytes.len() {
-        if bytes[i] == b'[' {
-            if let Some(rel_close) = input[i + 1..].find(']') {
-                let close_idx = i + 1 + rel_close;
+        if bytes[i] == b'`' {
+            if let Some(rel_end) = input[i + 1..].find('`') {
+                let end = i + 1 + rel_end + 1;
+                out.push_str(&input[i..end]);
+                i = end;
+                continue;
+            }
+        }
+        if input[i..].starts_with("[[") {
+            if let Some(rel_close) = input[i + 2..].find("]]") {
+                let inner = &input[i + 2..i + 2 + rel_close];
+                let display = inner
+                    .split_once('|')
+                    .map(|(_, alias)| alias.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| inner.trim());
+                out.push_str(display);
+                i = i + 2 + rel_close + 2;
+                continue;
+            }
+        }
+        if input[i..].starts_with("![") {
+            let label_start = i + 2;
+            if let Some(rel_close) = find_closing_bracket(&input[label_start..]) {
+                let close_idx = label_start + rel_close;
                 if input[close_idx + 1..].starts_with('(') {
-                    if let Some(rel_paren_end) = input[close_idx + 2..].find(')') {
-                        let label = &input[i + 1..close_idx];
-                        out.push_str(label);
-                        i = close_idx + 2 + rel_paren_end + 1;
+                    let url_start = close_idx + 2;
+                    if let Some(rel_paren_end) = find_balanced_paren_end(&input[url_start..]) {
+                        let alt = &input[label_start..close_idx];
+                        out.push_str(&strip_wikilinks(alt));
+                        i = url_start + rel_paren_end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if bytes[i] == b'[' && !input[i..].starts_with("[[") {
+            let label_start = i + 1;
+            if let Some(rel_close) = find_closing_bracket(&input[label_start..]) {
+                let close_idx = label_start + rel_close;
+                if input[close_idx + 1..].starts_with('(') {
+                    let url_start = close_idx + 2;
+                    if let Some(rel_paren_end) = find_balanced_paren_end(&input[url_start..]) {
+                        let label = &input[label_start..close_idx];
+                        out.push_str(&strip_wikilinks(label));
+                        i = url_start + rel_paren_end + 1;
                         continue;
                     }
                 }
@@ -961,53 +1043,79 @@ fn strip_markdown_links(input: &str) -> String {
     out
 }
 
+fn find_single_star(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'*' {
+            let prev_star = i > 0 && bytes[i - 1] == b'*';
+            let next_star = i + 1 < bytes.len() && bytes[i + 1] == b'*';
+            if !prev_star && !next_star {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
 fn append_inline_markdown_runs(
-    mut p: Paragraph,
+    p: Paragraph,
     raw: &str,
     base_italic: bool,
     color_hex: &str,
 ) -> Paragraph {
-    let text = strip_wikilinks(raw);
+    append_inline_markdown_runs_styled(p, raw, false, base_italic, color_hex)
+}
+
+fn append_inline_markdown_runs_styled(
+    mut p: Paragraph,
+    raw: &str,
+    base_bold: bool,
+    base_italic: bool,
+    color_hex: &str,
+) -> Paragraph {
     let code_fonts = RunFonts::new().ascii("Courier New").east_asia("Courier New");
-    let mut rest = text.as_str();
+    let mut rest = raw;
 
     while !rest.is_empty() {
         let next_bold = rest.find("**");
         let next_code = rest.find('`');
-        let next_italic = rest.find('*').filter(|&pos| Some(pos) != next_bold);
+        let next_italic = find_single_star(rest);
+        let next_wiki = rest.find("[[");
+        let next_img = rest.find("![");
+        let next_link = rest
+            .char_indices()
+            .find(|&(pos, ch)| ch == '[' && !rest[pos..].starts_with("[["))
+            .map(|(pos, _)| pos);
 
         let earliest = [
-            next_bold.map(|i| (i, 0usize)),
-            next_code.map(|i| (i, 1usize)),
-            next_italic.map(|i| (i, 2usize)),
+            next_code.map(|i| (i, 0usize)),
+            next_wiki.map(|i| (i, 1usize)),
+            next_img.map(|i| (i, 2usize)),
+            next_link.map(|i| (i, 3usize)),
+            next_bold.map(|i| (i, 4usize)),
+            next_italic.map(|i| (i, 5usize)),
         ]
         .into_iter()
         .flatten()
         .min_by_key(|&(pos, kind)| (pos, kind));
 
         let Some((idx, kind)) = earliest else {
-            p = p.add_run(make_styled_run(rest, false, base_italic, color_hex));
+            p = p.add_run(make_styled_run(rest, base_bold, base_italic, color_hex));
             break;
         };
 
         if idx > 0 {
-            p = p.add_run(make_styled_run(&rest[..idx], false, base_italic, color_hex));
+            p = p.add_run(make_styled_run(
+                &rest[..idx],
+                base_bold,
+                base_italic,
+                color_hex,
+            ));
         }
 
         match kind {
             0 => {
-                let after = &rest[idx + 2..];
-                if let Some(end) = after.find("**") {
-                    if end > 0 {
-                        p = p.add_run(make_styled_run(&after[..end], true, base_italic, color_hex));
-                        rest = &after[end + 2..];
-                        continue;
-                    }
-                }
-                p = p.add_run(make_styled_run("**", false, base_italic, color_hex));
-                rest = after;
-            }
-            1 => {
+                // Inline code span: preserve verbatim content without stripping links/wikilinks.
                 let after = &rest[idx + 1..];
                 if let Some(end) = after.find('`') {
                     if end > 0 {
@@ -1022,19 +1130,105 @@ fn append_inline_markdown_runs(
                         continue;
                     }
                 }
-                p = p.add_run(make_styled_run("`", false, base_italic, color_hex));
+                p = p.add_run(make_styled_run("`", base_bold, base_italic, color_hex));
+                rest = after;
+            }
+            1 => {
+                let after = &rest[idx + 2..];
+                if let Some(close) = after.find("]]") {
+                    let inner = &after[..close];
+                    let display = inner
+                        .split_once('|')
+                        .map(|(_, alias)| alias.trim())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| inner.trim());
+                    p = p.add_run(make_styled_run(display, base_bold, base_italic, color_hex));
+                    rest = &after[close + 2..];
+                    continue;
+                }
+                p = p.add_run(make_styled_run("[[", base_bold, base_italic, color_hex));
+                rest = after;
+            }
+            2 => {
+                let after_open = &rest[idx + 2..];
+                if let Some(rel_close) = find_closing_bracket(after_open) {
+                    let after_bracket = &after_open[rel_close + 1..];
+                    if let Some(after_paren) = after_bracket.strip_prefix('(') {
+                        if let Some(rel_paren_end) = find_balanced_paren_end(after_paren) {
+                            let alt = &after_open[..rel_close];
+                            if !alt.is_empty() {
+                                p = append_inline_markdown_runs_styled(
+                                    p,
+                                    alt,
+                                    base_bold,
+                                    base_italic,
+                                    color_hex,
+                                );
+                            }
+                            rest = &after_paren[rel_paren_end + 1..];
+                            continue;
+                        }
+                    }
+                }
+                p = p.add_run(make_styled_run("![", base_bold, base_italic, color_hex));
+                rest = after_open;
+            }
+            3 => {
+                let after_open = &rest[idx + 1..];
+                if let Some(rel_close) = find_closing_bracket(after_open) {
+                    let after_bracket = &after_open[rel_close + 1..];
+                    if let Some(after_paren) = after_bracket.strip_prefix('(') {
+                        if let Some(rel_paren_end) = find_balanced_paren_end(after_paren) {
+                            let label = &after_open[..rel_close];
+                            p = append_inline_markdown_runs_styled(
+                                p,
+                                label,
+                                base_bold,
+                                base_italic,
+                                color_hex,
+                            );
+                            rest = &after_paren[rel_paren_end + 1..];
+                            continue;
+                        }
+                    }
+                }
+                p = p.add_run(make_styled_run("[", base_bold, base_italic, color_hex));
+                rest = after_open;
+            }
+            4 => {
+                let after = &rest[idx + 2..];
+                if let Some(end) = after.find("**") {
+                    if end > 0 {
+                        p = append_inline_markdown_runs_styled(
+                            p,
+                            &after[..end],
+                            true,
+                            base_italic,
+                            color_hex,
+                        );
+                        rest = &after[end + 2..];
+                        continue;
+                    }
+                }
+                p = p.add_run(make_styled_run("**", base_bold, base_italic, color_hex));
                 rest = after;
             }
             _ => {
                 let after = &rest[idx + 1..];
-                if let Some(end) = after.find('*') {
+                if let Some(end) = find_single_star(after) {
                     if end > 0 {
-                        p = p.add_run(make_styled_run(&after[..end], false, true, color_hex));
+                        p = append_inline_markdown_runs_styled(
+                            p,
+                            &after[..end],
+                            base_bold,
+                            true,
+                            color_hex,
+                        );
                         rest = &after[end + 1..];
                         continue;
                     }
                 }
-                p = p.add_run(make_styled_run("*", false, base_italic, color_hex));
+                p = p.add_run(make_styled_run("*", base_bold, base_italic, color_hex));
                 rest = after;
             }
         }
@@ -1089,20 +1283,87 @@ fn is_markdown_table_separator(trimmed: &str) -> bool {
 }
 
 fn split_markdown_table_row(trimmed: &str) -> Vec<String> {
-    let stripped = trimmed
-        .strip_prefix('|')
-        .unwrap_or(trimmed)
-        .strip_suffix('|')
-        .unwrap_or(trimmed.strip_prefix('|').unwrap_or(trimmed));
-    stripped
-        .split('|')
-        .map(|cell| cell.trim().to_string())
-        .collect()
+    let bytes = trimmed.as_bytes();
+    let mut cells: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut i = 0usize;
+    let mut in_code = false;
+    let mut wikilink_depth: usize = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+            current.push('|');
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            in_code = !in_code;
+            current.push('`');
+            i += 1;
+            continue;
+        }
+        if !in_code {
+            if trimmed[i..].starts_with("[[") {
+                wikilink_depth += 1;
+                current.push_str("[[");
+                i += 2;
+                continue;
+            }
+            if wikilink_depth > 0 && trimmed[i..].starts_with("]]") {
+                wikilink_depth -= 1;
+                current.push_str("]]");
+                i += 2;
+                continue;
+            }
+            if wikilink_depth == 0 && bytes[i] == b'|' {
+                cells.push(current.trim().to_string());
+                current.clear();
+                i += 1;
+                continue;
+            }
+        }
+        let ch = trimmed[i..].chars().next().unwrap();
+        current.push(ch);
+        i += ch.len_utf8();
+    }
+    cells.push(current.trim().to_string());
+
+    if trimmed.starts_with('|') && cells.first().is_some_and(|c| c.is_empty()) {
+        cells.remove(0);
+    }
+    let trailing_unescaped_pipe = if let Some(prefix) = trimmed.strip_suffix('|') {
+        let backslashes = prefix.bytes().rev().take_while(|&b| b == b'\\').count();
+        backslashes % 2 == 0
+    } else {
+        false
+    };
+    if trailing_unescaped_pipe && cells.last().is_some_and(|c| c.is_empty()) {
+        cells.pop();
+    }
+    cells
+}
+
+fn leading_indent_columns(line: &str) -> (usize, &str) {
+    let mut cols = 0usize;
+    let mut byte_idx = 0usize;
+    for ch in line.chars() {
+        match ch {
+            ' ' => {
+                cols += 1;
+                byte_idx += 1;
+            }
+            '\t' => {
+                cols += 2;
+                byte_idx += 1;
+            }
+            _ => break,
+        }
+    }
+    (cols, &line[byte_idx..])
 }
 
 fn parse_unordered_list_item(line: &str) -> Option<(usize, &str)> {
-    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
-    let trimmed = &line[leading_spaces..];
+    let (leading_cols, trimmed) = leading_indent_columns(line);
     let rest = trimmed
         .strip_prefix("- ")
         .or_else(|| trimmed.strip_prefix("* "))
@@ -1112,12 +1373,11 @@ fn parse_unordered_list_item(line: &str) -> Option<(usize, &str)> {
         .or_else(|| rest.strip_prefix("[x] "))
         .or_else(|| rest.strip_prefix("[X] "))
         .unwrap_or(rest);
-    Some((leading_spaces / 2, clean.trim()))
+    Some((leading_cols / 2, clean.trim()))
 }
 
 fn parse_ordered_list_item(line: &str) -> Option<(usize, usize, &str)> {
-    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
-    let trimmed = &line[leading_spaces..];
+    let (leading_cols, trimmed) = leading_indent_columns(line);
     let digits_end = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
     if digits_end == 0 {
         return None;
@@ -1125,7 +1385,7 @@ fn parse_ordered_list_item(line: &str) -> Option<(usize, usize, &str)> {
     let after_digits = &trimmed[digits_end..];
     let text = after_digits.strip_prefix(". ")?;
     let num = trimmed[..digits_end].parse::<usize>().ok()?;
-    Some((leading_spaces / 2, num, text.trim()))
+    Some((leading_cols / 2, num, text.trim()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1202,7 +1462,8 @@ pub(crate) fn create_unique_office_file_atomic(
         )
     })?;
     let stem = crate::vault::file_stem_for_title(title, "deliverable");
-    for counter in 0u32.. {
+    const MAX_UNIQUE_ATTEMPTS: u32 = 10_000;
+    for counter in 0u32..MAX_UNIQUE_ATTEMPTS {
         let candidate_name = if counter == 0 {
             format!("{stem}.{ext}")
         } else {
@@ -1230,7 +1491,10 @@ pub(crate) fn create_unique_office_file_atomic(
             }
         }
     }
-    unreachable!("u32 counter covers unlimited attempts")
+    Err(format!(
+        "Failed to allocate unique filename in {} after {MAX_UNIQUE_ATTEMPTS} attempts.",
+        dir.display()
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1258,7 +1522,24 @@ fn persist_and_register_office_file(
                     )
                 })?;
             }
-            crate::office_edit::atomic_write_bytes(&validated, bytes, fmt)?;
+            let watched_doc_id = crate::file_watch::find_watched_document_id_by_path(&app, &validated);
+            if let Some(ref wid) = watched_doc_id {
+                crate::file_watch::suppress_document_watch(&app, wid);
+            }
+            if let Err(err) = crate::office_edit::atomic_write_bytes(&validated, bytes, fmt) {
+                if let Some(ref wid) = watched_doc_id {
+                    crate::file_watch::clear_document_watch_suppression(&app, wid);
+                }
+                return Err(err);
+            }
+            if let Some(ref wid) = watched_doc_id {
+                if let Ok((modified, file_size)) = crate::office_edit::file_metadata_stats(&validated)
+                {
+                    crate::file_watch::record_internal_write(&app, wid, file_size, modified);
+                } else {
+                    crate::file_watch::clear_document_watch_suppression(&app, wid);
+                }
+            }
             validated
         }
         None => {
@@ -1283,6 +1564,21 @@ fn persist_and_register_office_file(
             dest_path.display()
         )
     })?;
+
+    let existed_before: bool = {
+        let conn = database
+            .conn
+            .lock()
+            .map_err(|_| "SQLite lock was poisoned".to_string())?;
+        conn.query_row(
+            "SELECT 1 FROM documents WHERE id = ?1 LIMIT 1",
+            params![&doc.id],
+            |_| Ok(true),
+        )
+        .optional()
+        .map_err(|err| format!("Failed to check existing document: {err}"))?
+        .unwrap_or(false)
+    };
 
     let knowledge_root = PathBuf::from(crate::documents::KNOWLEDGE_ROOT_PATH);
     crate::documents::additive_upsert_documents(
@@ -1319,7 +1615,7 @@ fn persist_and_register_office_file(
 
     if let Some(cid) = valid_collection.as_deref() {
         crate::documents::assign_collection(&database, &[doc.id.clone()], Some(cid))?;
-    } else {
+    } else if !existed_before {
         let conn = database
             .conn
             .lock()
@@ -1334,13 +1630,7 @@ fn persist_and_register_office_file(
         .map_err(|err| format!("Failed to position unfiled deliverable: {err}"))?;
     }
 
-    let snapshot_docs =
-        crate::documents::load_documents_for_root(&database, crate::documents::KNOWLEDGE_ROOT_ID)?;
-    let registered_doc = snapshot_docs
-        .iter()
-        .find(|d| d.id == doc.id)
-        .cloned()
-        .unwrap_or(doc);
+    let registered_doc = crate::documents::load_document_by_id(&database, &doc.id)?.unwrap_or(doc);
 
     crate::documents::upsert_registry_paths(&registry, std::slice::from_ref(&registered_doc))?;
     let _ = crate::document_index::enqueue_document_reindex(registered_doc.id.clone(), app);
@@ -1560,5 +1850,50 @@ fn main() {}
         assert_eq!(root_path, crate::documents::KNOWLEDGE_ROOT_PATH);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deliverable_specs_tolerate_null_arrays_and_sources_alias() {
+        let xlsx: XlsxDeliverableSpec = serde_json::from_str(
+            r#"{"sheets":[{"name":"Summary","columns":null,"rows":null}],"sources":null}"#,
+        )
+        .unwrap();
+        assert_eq!(xlsx.sheets.len(), 1);
+        assert!(xlsx.sheets[0].columns.is_empty());
+        assert!(xlsx.sources.is_empty());
+
+        let docx: DocxDeliverableSpec = serde_json::from_str(
+            r#"{"title":"Brief","sections":[{"heading":"H1","paragraphs":null,"bullets":null,"table":{"columns":null,"rows":null}}],"sources":["a.pdf"]}"#,
+        )
+        .unwrap();
+        assert_eq!(docx.references, vec!["a.pdf"]);
+        assert!(docx.sections[0].paragraphs.is_empty());
+        assert!(docx.sections[0].bullets.is_empty());
+        assert!(docx.sections[0].table.as_ref().unwrap().rows.is_empty());
+    }
+
+    #[test]
+    fn markdown_helpers_handle_pipes_wikilinks_images_parens_code_and_tabs() {
+        assert_eq!(
+            split_markdown_table_row("| [[Paper|Alias]] | a\\|b | `x|y` |"),
+            vec!["[[Paper|Alias]]", "a|b", "`x|y`"]
+        );
+
+        assert_eq!(
+            strip_wikilinks(
+                "`[[Raw|Keep]]` & [Wiki](https://en.wikipedia.org/wiki/Rust_(lang)) & ![pic](https://x/img_(1).png)"
+            ),
+            "`[[Raw|Keep]]` & Wiki & pic"
+        );
+
+        assert_eq!(parse_unordered_list_item("\t- Nested item"), Some((1, "Nested item")));
+        assert_eq!(parse_ordered_list_item("\t\t2. Sub step"), Some((2, 2, "Sub step")));
+
+        let docx = markdown_to_docx_bytes(
+            "Title",
+            "See `[[literal|keep]]` and ![alt](https://x.com/a_(1).png) and *italic **stay** here*.\n\n\t- Tab item\n\n| Col | Expr |\n| --- | --- |\n| [[Note|Shown]] | `a|b` \\| ok |\n",
+        )
+        .unwrap();
+        assert!(docx.starts_with(ZIP_MAGIC));
     }
 }

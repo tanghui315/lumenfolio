@@ -1285,23 +1285,30 @@ pub fn execute_rag_tool_call_with_adapter(
         .map(str::trim)
         .filter(|id| !id.is_empty());
     let primary_document_id = document_id.trim();
-    let target_document_id = match requested_document_id {
-        Some(requested) => {
-            let matches_primary = !primary_document_id.is_empty() && requested == primary_document_id;
-            let matches_ref = reference_document_ids.contains(&requested);
-            if matches_primary || matches_ref {
-                requested
-            } else {
-                return tool_error_output(
-                    trimmed_tool,
-                    args,
-                    &format!(
-                        "Document '{requested}' is not accessible in this session (must be the focus document or a visible/@-referenced document)."
-                    ),
-                );
+    let target_document_id = if trimmed_tool == "propose_office_deliverable" {
+        // Deliverable proposals create a brand-new standalone workspace file and
+        // must never attach to a focus/open document even if the model passes documentId.
+        ""
+    } else {
+        match requested_document_id {
+            Some(requested) => {
+                let matches_primary =
+                    !primary_document_id.is_empty() && requested == primary_document_id;
+                let matches_ref = reference_document_ids.contains(&requested);
+                if matches_primary || matches_ref {
+                    requested
+                } else {
+                    return tool_error_output(
+                        trimmed_tool,
+                        args,
+                        &format!(
+                            "Document '{requested}' is not accessible in this session (must be the focus document or a visible/@-referenced document)."
+                        ),
+                    );
+                }
             }
+            None => primary_document_id,
         }
-        None => primary_document_id,
     };
 
     let registry = RagToolRegistry::new(conn, target_document_id, capabilities.max_quote_chars);
@@ -1847,8 +1854,6 @@ fn execute_read_note_source_tool(
 /// Hard cap on cells rendered for the model, so a large workbook can't blow the
 /// context budget. Truncation past this is stated in the returned text.
 const MAX_SHEET_CELLS: usize = 6_000;
-const STRUCTURED_OUTPUT_CHUNK_CHARS: usize = 550;
-
 /// Split structured Markdown/paragraph output into <= `max_chars` chunks along
 /// line boundaries so citations stay compact without dropping trailing rows or
 /// slicing mid-line.
@@ -1930,7 +1935,8 @@ fn execute_read_sheet_tool(
         (None, None) => format!("{title} (spreadsheet)"),
     };
     let start_key = start_row.unwrap_or(1);
-    let chunks = split_text_chunks_by_lines(&grid, STRUCTURED_OUTPUT_CHUNK_CHARS);
+    let chunk_chars = registry.max_quote_chars.clamp(400, 4_000);
+    let chunks = split_text_chunks_by_lines(&grid, chunk_chars);
     let citations: Vec<Citation> = chunks
         .into_iter()
         .enumerate()
@@ -2019,10 +2025,7 @@ fn execute_read_docx_paragraphs_tool(
         };
         lines.push(format!(
             "[P{} · {} · {}] {}",
-            p.index,
-            p.role,
-            status,
-            p.text.replace('\n', " ")
+            p.index, p.role, status, &p.text
         ));
     }
     if last_idx < total {
@@ -2033,7 +2036,8 @@ fn execute_read_docx_paragraphs_tool(
     }
     let body = lines.join("\n");
     let section_title = format!("{title} (paragraphs {first_idx}–{last_idx})");
-    let chunks = split_text_chunks_by_lines(&body, STRUCTURED_OUTPUT_CHUNK_CHARS);
+    let chunk_chars = registry.max_quote_chars.clamp(400, 4_000);
+    let chunks = split_text_chunks_by_lines(&body, chunk_chars);
     let citations: Vec<Citation> = chunks
         .into_iter()
         .enumerate()
@@ -2334,14 +2338,6 @@ fn execute_propose_docx_edit_tool(
     })
 }
 
-fn is_valid_excel_sheet_name(name: &str) -> bool {
-    let chars = name.chars().count();
-    (1..=31).contains(&chars)
-        && !name
-            .chars()
-            .any(|ch| matches!(ch, '\\' | '/' | '?' | '*' | '[' | ']' | ':'))
-}
-
 fn is_nonempty_string_array(value: Option<&serde_json::Value>) -> bool {
     value
         .and_then(|v| v.as_array())
@@ -2360,17 +2356,20 @@ fn validate_table_spec(table: &serde_json::Value, context: &str) -> Result<(), S
     if !cols.iter().all(|c| c.is_string()) {
         return Err(format!("{context}: `table.columns` items must be strings."));
     }
-    let rows = obj
-        .get("rows")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| format!("{context}: `table.rows` must be an array."))?;
-    for (r_idx, row) in rows.iter().enumerate() {
-        if !row.is_array() {
-            return Err(format!(
-                "{context}: `table.rows[{}]` must be an array.",
-                r_idx
-            ));
+    if let Some(rows_val) = obj.get("rows").filter(|v| !v.is_null()) {
+        let rows = rows_val
+            .as_array()
+            .ok_or_else(|| format!("{context}: `table.rows` must be an array."))?;
+        for (r_idx, row) in rows.iter().enumerate() {
+            if !row.is_array() {
+                return Err(format!(
+                    "{context}: `table.rows[{}]` must be an array.",
+                    r_idx
+                ));
+            }
         }
+    } else if obj.get("rows").is_none() {
+        return Err(format!("{context}: `table.rows` must be an array."));
     }
     Ok(())
 }
@@ -2420,19 +2419,21 @@ fn validate_and_normalize_deliverable_spec(
                 .ok_or_else(|| {
                     "xlsx deliverable `spec.sheets` must be a non-empty array.".to_string()
                 })?;
+            let mut seen_names: std::collections::HashSet<String> =
+                std::collections::HashSet::with_capacity(sheets.len());
             for (idx, sheet) in sheets.iter().enumerate() {
                 let Some(obj) = sheet.as_object() else {
                     return Err(format!("xlsx `spec.sheets[{idx}]` must be an object."));
                 };
-                let name = obj
+                let raw_name = obj
                     .get("name")
                     .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
                     .ok_or_else(|| format!("xlsx `spec.sheets[{idx}].name` is required."))?;
-                if !is_valid_excel_sheet_name(name) {
+                let valid_name = crate::office_edit::validate_sheet_name(raw_name)?;
+                let key = valid_name.to_ascii_lowercase();
+                if !seen_names.insert(key) {
                     return Err(format!(
-                        "xlsx sheet name '{name}' must be 1–31 chars and omit \\ / ? * [ ] :."
+                        "Duplicate sheet name '{valid_name}' in xlsx deliverable spec."
                     ));
                 }
                 let cols_len = obj
@@ -2440,23 +2441,40 @@ fn validate_and_normalize_deliverable_spec(
                     .and_then(|v| v.as_array())
                     .map(Vec::len)
                     .unwrap_or(0);
-                let rows = obj
-                    .get("rows")
-                    .and_then(|v| v.as_array())
-                    .ok_or_else(|| format!("xlsx `spec.sheets[{idx}].rows` must be an array."))?;
-                for (r_idx, row) in rows.iter().enumerate() {
-                    if !row.is_array() {
-                        return Err(format!(
-                            "xlsx `spec.sheets[{idx}].rows[{r_idx}]` must be an array."
-                        ));
+                let rows_len = match obj.get("rows") {
+                    Some(v) if !v.is_null() => {
+                        let rows = v.as_array().ok_or_else(|| {
+                            format!("xlsx `spec.sheets[{idx}].rows` must be an array.")
+                        })?;
+                        for (r_idx, row) in rows.iter().enumerate() {
+                            if !row.is_array() {
+                                return Err(format!(
+                                    "xlsx `spec.sheets[{idx}].rows[{r_idx}]` must be an array."
+                                ));
+                            }
+                        }
+                        rows.len()
                     }
-                }
-                if cols_len == 0 && rows.is_empty() {
+                    _ => 0,
+                };
+                if cols_len == 0 && rows_len == 0 {
                     return Err(format!(
-                        "xlsx `spec.sheets[{idx}]` ('{name}') must have non-empty `columns` or `rows`."
+                        "xlsx `spec.sheets[{idx}]` ('{valid_name}') must have non-empty `columns` or `rows`."
                     ));
                 }
             }
+            let mut typed: crate::office_export::XlsxDeliverableSpec =
+                serde_json::from_value(serde_json::Value::Object(normalized))
+                    .map_err(|err| format!("Invalid xlsx deliverable spec: {err}"))?;
+            for sheet in &mut typed.sheets {
+                sheet.name = crate::office_edit::validate_sheet_name(&sheet.name)?;
+            }
+            let value = serde_json::to_value(&typed)
+                .map_err(|err| format!("Failed to normalize xlsx deliverable spec: {err}"))?;
+            normalized = value
+                .as_object()
+                .cloned()
+                .ok_or_else(|| "Normalized xlsx deliverable spec must be an object.".to_string())?;
         }
         "docx" => {
             if normalized
@@ -2480,7 +2498,7 @@ fn validate_and_normalize_deliverable_spec(
                 let Some(obj) = sec.as_object() else {
                     return Err(format!("docx `spec.sections[{idx}]` must be an object."));
                 };
-                if let Some(level) = obj.get("level") {
+                if let Some(level) = obj.get("level").filter(|v| !v.is_null()) {
                     let valid = level.as_u64().is_some_and(|l| (1..=6).contains(&l));
                     if !valid {
                         return Err(format!(
@@ -2510,6 +2528,15 @@ fn validate_and_normalize_deliverable_spec(
                     ));
                 }
             }
+            let typed: crate::office_export::DocxDeliverableSpec =
+                serde_json::from_value(serde_json::Value::Object(normalized))
+                    .map_err(|err| format!("Invalid docx deliverable spec: {err}"))?;
+            let value = serde_json::to_value(&typed)
+                .map_err(|err| format!("Failed to normalize docx deliverable spec: {err}"))?;
+            normalized = value
+                .as_object()
+                .cloned()
+                .ok_or_else(|| "Normalized docx deliverable spec must be an object.".to_string())?;
         }
         "pptx" => {
             if normalized
@@ -2621,7 +2648,7 @@ fn validate_and_normalize_deliverable_spec(
 }
 
 fn execute_propose_office_deliverable_tool(
-    registry: &RagToolRegistry<'_>,
+    _registry: &RagToolRegistry<'_>,
     args: &serde_json::Value,
 ) -> Result<RagToolExecutionOutput, String> {
     let format = string_arg(args, "format")
@@ -2670,7 +2697,7 @@ fn execute_propose_office_deliverable_tool(
             }
         ),
         bbox_list: serde_json::json!([]),
-        document_id: registry.document_id.to_string(),
+        document_id: String::new(),
         source: "office_proposal".to_string(),
     };
 
@@ -2681,7 +2708,7 @@ fn execute_propose_office_deliverable_tool(
         tool_call: tool_success_call(
             RagToolName::ProposeOfficeDeliverable,
             serde_json::json!({
-                "documentId": registry.document_id,
+                "documentId": "",
                 "documentTitle": suggested_title,
                 "summary": summary,
                 "format": format,
@@ -11062,6 +11089,58 @@ mod tests {
         );
         assert_eq!(bad_xlsx.tool_call.status, "error");
         assert!(bad_xlsx.citations.is_empty());
+
+        // Case-insensitive duplicate sheet names reject cleanly.
+        let dup_xlsx = execute_rag_tool_call_for_capabilities(
+            &conn,
+            "doc-xlsx",
+            &[],
+            "propose_office_deliverable",
+            &serde_json::json!({
+                "format": "xlsx",
+                "suggestedTitle": "Dup Sheet",
+                "spec": {
+                    "sheets": [
+                        { "name": "Summary", "columns": ["A"], "rows": [[1]] },
+                        { "name": "summary", "columns": ["B"], "rows": [[2]] }
+                    ]
+                }
+            }),
+            "",
+            caps,
+        );
+        assert_eq!(dup_xlsx.tool_call.status, "error");
+
+        // Stray documentId on propose_office_deliverable does not fail nor attach deliverable to focus doc;
+        // null arrays and `sources` normalize to valid DocxDeliverableSpec fields.
+        let docx_prop = execute_rag_tool_call_for_capabilities(
+            &conn,
+            "doc-pdf",
+            &[],
+            "propose_office_deliverable",
+            &serde_json::json!({
+                "documentId": "nonexistent-doc",
+                "format": "docx",
+                "suggestedTitle": "Brief",
+                "spec": {
+                    "sections": [{ "heading": "Intro", "paragraphs": null, "bullets": null }],
+                    "sources": ["Paper A"]
+                }
+            }),
+            "",
+            caps,
+        );
+        assert_eq!(docx_prop.tool_call.status, "ok");
+        assert_eq!(docx_prop.tool_call.input["documentId"], "");
+        assert_eq!(docx_prop.citations[0].document_id, "");
+        assert_eq!(
+            docx_prop.tool_call.input["deliverableSpec"]["references"],
+            serde_json::json!(["Paper A"])
+        );
+        assert_eq!(
+            docx_prop.tool_call.input["deliverableSpec"]["sections"][0]["paragraphs"],
+            serde_json::json!([])
+        );
     }
 
     #[test]
@@ -11133,6 +11212,10 @@ mod tests {
         )
         .expect("update path");
 
+        let caps = RagToolCapabilities {
+            max_quote_chars: 400,
+            ..RagToolCapabilities::default()
+        };
         let p1 = execute_rag_tool_call_for_capabilities(
             &conn,
             "doc-xlsx",
@@ -11140,7 +11223,7 @@ mod tests {
             "read_sheet",
             &serde_json::json!({ "sheet": "Sheet1", "startRow": 1, "maxRows": 10 }),
             "",
-            RagToolCapabilities::default(),
+            caps,
         );
         let p2 = execute_rag_tool_call_for_capabilities(
             &conn,
@@ -11149,7 +11232,7 @@ mod tests {
             "read_sheet",
             &serde_json::json!({ "sheet": "Sheet1", "startRow": 11, "maxRows": 10 }),
             "",
-            RagToolCapabilities::default(),
+            caps,
         );
         let _ = std::fs::remove_file(&path);
 

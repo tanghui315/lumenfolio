@@ -20,7 +20,7 @@ use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions},
     io::{Cursor, Read, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::Command,
     str::FromStr,
     sync::atomic::{AtomicU64, Ordering},
@@ -35,7 +35,7 @@ use quick_xml::{
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::{Manager, State};
-use umya_spreadsheet::{CellErrorType, HorizontalAlignmentValues, Workbook};
+use umya_spreadsheet::{CellErrorType, DefinedName, HorizontalAlignmentValues, Workbook};
 use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
 use crate::{AppDatabase, PdfRegistry};
@@ -98,14 +98,17 @@ pub(crate) fn resolve_openable_document_path(
         ));
     }
     let target = PathBuf::from(&raw_path);
+    if !target.is_absolute() {
+        return Err("Document path must be an absolute filesystem path.".to_string());
+    }
     let ext = target
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if !matches!(ext.as_str(), "pdf" | "docx" | "xlsx" | "pptx") {
+    if ext != content_type {
         return Err(format!(
-            "Unsupported file extension '.{ext}'; expected pdf, docx, xlsx, or pptx."
+            "Unsupported or mismatched file extension '.{ext}' for document type '{content_type}'."
         ));
     }
     if !target.is_file() {
@@ -120,6 +123,17 @@ fn is_virtual_scheme(path: &str) -> bool {
         .any(|prefix| path.starts_with(prefix))
 }
 
+fn strip_windows_verbatim_prefix(target: &Path) -> PathBuf {
+    let raw = target.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(win) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(win)
+    } else {
+        target.to_path_buf()
+    }
+}
+
 fn build_default_app_command(target: &Path) -> Result<Command, String> {
     build_default_app_command_for_os(target, std::env::consts::OS)
 }
@@ -132,10 +146,11 @@ fn build_default_app_command_for_os(target: &Path, os: &str) -> Result<Command, 
             Ok(cmd)
         }
         // Windows: NEVER use `cmd /C start ""` (shell metacharacters like &, |, ^, %, (, )
-        // break or inject commands). `explorer.exe <path>` launches directly via CreateProcess.
+        // break or inject commands). `explorer.exe <path>` launches directly via CreateProcess,
+        // and stripping `\\?\` verbatim prefixes avoids explorer rejecting canonicalized paths.
         "windows" => {
             let mut cmd = Command::new("explorer.exe");
-            cmd.arg(target);
+            cmd.arg(strip_windows_verbatim_prefix(target));
             Ok(cmd)
         }
         "linux" | "freebsd" | "openbsd" | "netbsd" => {
@@ -227,7 +242,7 @@ fn resolve_xlsx_path_from_state(
     resolve_office_doc_path_from_db(&conn, doc_id, "xlsx")
 }
 
-fn file_metadata_stats(path: &Path) -> Result<(u64, u64), String> {
+pub(crate) fn file_metadata_stats(path: &Path) -> Result<(u64, u64), String> {
     let meta = fs::metadata(path)
         .map_err(|err| format!("Failed to read file metadata {}: {err}", path.display()))?;
     if !meta.is_file() {
@@ -434,31 +449,54 @@ pub(crate) fn restore_office_backup(
         (PathBuf::from(p), ct)
     };
 
-    let chosen = resolve_backup_file_path(
+    let outcome = restore_office_backup_inner(
+        &target_path,
         &app_data_dir,
         &doc_id,
         backup_id.as_deref(),
         &content_type,
+        Some(&app),
     )?;
-    let bytes = fs::read(&chosen.1)
-        .map_err(|err| format!("Failed to read backup file {}: {err}", chosen.0))?;
 
-    crate::file_watch::suppress_document_watch(&app, &doc_id);
-    atomic_write_bytes(&target_path, &bytes, &content_type)?;
-    let (modified, file_size) = file_metadata_stats(&target_path)?;
-    crate::file_watch::record_internal_write(&app, &doc_id, file_size, modified);
-
-    {
-        let conn = database
-            .conn
-            .lock()
-            .map_err(|_| "SQLite lock was poisoned".to_string())?;
-        update_doc_metadata_and_stale(&conn, &doc_id, file_size, modified)?;
+    if let Ok(conn) = database.conn.lock() {
+        if let Err(err) = update_doc_metadata_and_stale(&conn, &doc_id, outcome.file_size, outcome.modified) {
+            log::warn!("Non-fatal SQLite metadata update skip after restore for {doc_id}: {err}");
+        }
     }
     let _ = crate::document_index::enqueue_document_reindex(doc_id.clone(), app.clone());
 
+    Ok(outcome)
+}
+
+fn restore_office_backup_inner(
+    target_path: &Path,
+    app_data_dir: &Path,
+    doc_id: &str,
+    backup_id: Option<&str>,
+    content_type: &str,
+    app: Option<&tauri::AppHandle>,
+) -> Result<RestoreOfficeBackupResult, String> {
+    let chosen = resolve_backup_file_path(app_data_dir, doc_id, backup_id, content_type)?;
+    let bytes = fs::read(&chosen.1)
+        .map_err(|err| format!("Failed to read backup file {}: {err}", chosen.0))?;
+
+    if let Some(app_handle) = app {
+        crate::file_watch::suppress_document_watch(app_handle, doc_id);
+    }
+    if let Err(err) = atomic_write_bytes(target_path, &bytes, content_type) {
+        if let Some(app_handle) = app {
+            crate::file_watch::clear_document_watch_suppression(app_handle, doc_id);
+        }
+        return Err(err);
+    }
+    let _ = fs::remove_file(&chosen.1);
+    let (modified, file_size) = file_metadata_stats(target_path)?;
+    if let Some(app_handle) = app {
+        crate::file_watch::record_internal_write(app_handle, doc_id, file_size, modified);
+    }
+
     Ok(RestoreOfficeBackupResult {
-        document_id: doc_id,
+        document_id: doc_id.to_string(),
         backup_id: chosen.0,
         modified,
         file_size,
@@ -474,7 +512,15 @@ fn resolve_backup_file_path(
     let dir = undo_dir_for_doc(app_data_dir, document_id);
     let id = match backup_id.map(str::trim).filter(|s| !s.is_empty()) {
         Some(explicit) => {
-            if explicit.contains('/') || explicit.contains('\\') || explicit.contains("..") {
+            if explicit.contains('/')
+                || explicit.contains('\\')
+                || explicit.contains("..")
+                || explicit.contains(':')
+            {
+                return Err("Invalid backup id".to_string());
+            }
+            let mut comps = Path::new(explicit).components();
+            if !matches!((comps.next(), comps.next()), (Some(Component::Normal(_)), None)) {
                 return Err("Invalid backup id".to_string());
             }
             explicit.to_string()
@@ -988,16 +1034,21 @@ pub(crate) fn apply_xlsx_patches(
         .app_data_dir()
         .map_err(|err| format!("Failed to resolve app data dir: {err}"))?;
 
-    crate::file_watch::suppress_document_watch(&app, &doc_id);
-    let outcome = apply_xlsx_patches_to_file(&path, &app_data_dir, &doc_id, &ops, expected_modified)?;
-    crate::file_watch::record_internal_write(&app, &doc_id, outcome.file_size, outcome.modified);
+    let outcome = apply_xlsx_patches_inner(
+        &path,
+        &app_data_dir,
+        &doc_id,
+        &ops,
+        expected_modified,
+        Some(&app),
+    )?;
 
-    {
-        let conn = database
-            .conn
-            .lock()
-            .map_err(|_| "SQLite lock was poisoned".to_string())?;
-        update_doc_metadata_and_stale(&conn, &doc_id, outcome.file_size, outcome.modified)?;
+    if let Ok(conn) = database.conn.lock() {
+        if let Err(err) =
+            update_doc_metadata_and_stale(&conn, &doc_id, outcome.file_size, outcome.modified)
+        {
+            log::warn!("Non-fatal SQLite metadata update skip after xlsx save for {doc_id}: {err}");
+        }
     }
     let _ = crate::document_index::enqueue_document_reindex(doc_id, app);
     Ok(outcome)
@@ -1009,6 +1060,17 @@ pub(crate) fn apply_xlsx_patches_to_file(
     document_id: &str,
     ops: &[SheetPatchOp],
     expected_modified: Option<u64>,
+) -> Result<ApplyOfficePatchesResult, String> {
+    apply_xlsx_patches_inner(path, app_data_dir, document_id, ops, expected_modified, None)
+}
+
+fn apply_xlsx_patches_inner(
+    path: &Path,
+    app_data_dir: &Path,
+    document_id: &str,
+    ops: &[SheetPatchOp],
+    expected_modified: Option<u64>,
+    app: Option<&tauri::AppHandle>,
 ) -> Result<ApplyOfficePatchesResult, String> {
     if ops.is_empty() {
         return Err("Patch ops cannot be empty.".to_string());
@@ -1033,8 +1095,20 @@ pub(crate) fn apply_xlsx_patches_to_file(
     let finalized_bytes = finalize_xlsx_recalc_and_calc_chain(&raw_buf.into_inner())?;
     let (backup_id, backup_count) =
         create_undo_backup_in_dir(app_data_dir, document_id, path, "xlsx")?;
-    atomic_write_bytes(path, &finalized_bytes, "xlsx")?;
+
+    if let Some(app_handle) = app {
+        crate::file_watch::suppress_document_watch(app_handle, document_id);
+    }
+    if let Err(err) = atomic_write_bytes(path, &finalized_bytes, "xlsx") {
+        if let Some(app_handle) = app {
+            crate::file_watch::clear_document_watch_suppression(app_handle, document_id);
+        }
+        return Err(err);
+    }
     let (modified, file_size) = file_metadata_stats(path)?;
+    if let Some(app_handle) = app {
+        crate::file_watch::record_internal_write(app_handle, document_id, file_size, modified);
+    }
 
     Ok(ApplyOfficePatchesResult {
         document_id: document_id.to_string(),
@@ -1051,6 +1125,8 @@ fn apply_sheet_ops_to_workbook(
     ops: &[SheetPatchOp],
 ) -> Result<Vec<ResolvedSheetPatchOp>, String> {
     let mut resolved = Vec::with_capacity(ops.len());
+    let mut explicit_cached: HashSet<(String, u32, u32)> = HashSet::new();
+
     for (idx, op) in ops.iter().enumerate() {
         let step = idx + 1;
         match op {
@@ -1073,13 +1149,19 @@ fn apply_sheet_ops_to_workbook(
                     .map(|c| {
                         let cv = c.cell_value();
                         if cv.is_formula() {
-                            format!("={}", cv.formula())
+                            let body = cv.formula().trim();
+                            if body.starts_with('=') {
+                                body.to_string()
+                            } else {
+                                format!("={body}")
+                            }
                         } else {
                             cv.value().to_string()
                         }
                     })
                     .unwrap_or_default();
 
+                let sheet_key = actual_sheet.to_ascii_lowercase();
                 let after_value;
                 let trimmed_formula = value.trim();
                 if let Some(formula_rest) = trimmed_formula.strip_prefix('=') {
@@ -1090,14 +1172,21 @@ fn apply_sheet_ops_to_workbook(
                     let cv = worksheet.cell_value_mut((col, row));
                     cv.set_formula(body);
                     apply_cached_formula_value(cv, cached_value.as_deref());
+                    if cached_value.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                        explicit_cached.insert((sheet_key, col, row));
+                    } else {
+                        explicit_cached.remove(&(sheet_key, col, row));
+                    }
                     after_value = format!("={body}");
                 } else if value.is_empty() {
                     if worksheet.cell((col, row)).is_some() {
                         worksheet.cell_value_mut((col, row)).set_blank();
                     }
+                    explicit_cached.remove(&(sheet_key, col, row));
                     after_value = String::new();
                 } else {
                     worksheet.cell_value_mut((col, row)).set_value(value.clone());
+                    explicit_cached.remove(&(sheet_key, col, row));
                     after_value = value.clone();
                 }
 
@@ -1182,6 +1271,40 @@ fn apply_sheet_ops_to_workbook(
                     .map_err(|err| format!("Op {step}: failed to access sheet: {err}"))?
                     .set_name(valid_to.clone());
 
+                // Rewrite sheet-qualified references across all worksheets & defined names
+                // so cross-sheet formulas do not break with #REF! on open.
+                for ws in book.sheet_collection_mut() {
+                    for cell in ws.cells_mut() {
+                        let cv = cell.cell_value_mut();
+                        if cv.is_formula() {
+                            if let Some(updated) =
+                                rewrite_sheet_name_in_formula(cv.formula(), &actual_from, &valid_to)
+                            {
+                                cv.set_formula(updated);
+                            }
+                        }
+                    }
+                    rewrite_defined_names_address(ws.defined_names_mut(), |addr| {
+                        rewrite_sheet_name_in_formula(addr, &actual_from, &valid_to)
+                    });
+                }
+                rewrite_defined_names_address(book.defined_names_mut(), |addr| {
+                    rewrite_sheet_name_in_formula(addr, &actual_from, &valid_to)
+                });
+
+                let old_key = actual_from.to_ascii_lowercase();
+                let new_key = valid_to.to_ascii_lowercase();
+                explicit_cached = explicit_cached
+                    .into_iter()
+                    .map(|(s, c, r)| {
+                        if s == old_key {
+                            (new_key.clone(), c, r)
+                        } else {
+                            (s, c, r)
+                        }
+                    })
+                    .collect();
+
                 resolved.push(ResolvedSheetPatchOp {
                     op: "rename_sheet".to_string(),
                     sheet: Some(valid_to.clone()),
@@ -1220,7 +1343,52 @@ fn apply_sheet_ops_to_workbook(
                         "Op {step}: inserting {count} row(s) at row {before_row} exceeds Excel row limit {MAX_XLSX_ROW}."
                     ));
                 }
-                book.insert_new_row(&actual_sheet, *before_row, *count);
+                // IMPORTANT: Do NOT call `book.insert_new_row` — umya-spreadsheet 3.1.1's
+                // Workbook::adjustment_insert_coordinate_with_sheet shifts rows on EVERY
+                // worksheet unconditionally. Shift only `actual_sheet`, and on other sheets
+                // + workbook defined names rewrite cross-sheet formulas/ranges referencing `actual_sheet`.
+                for ws in book.sheet_collection_mut() {
+                    if ws.name() == actual_sheet {
+                        ws.insert_new_row(*before_row, *count);
+                    } else {
+                        for cell in ws.cells_mut() {
+                            let cv = cell.cell_value_mut();
+                            if cv.is_formula() {
+                                if let Some(updated) = shift_cross_sheet_rows_in_formula(
+                                    cv.formula(),
+                                    &actual_sheet,
+                                    *before_row,
+                                    *count,
+                                ) {
+                                    cv.set_formula(updated);
+                                }
+                            }
+                        }
+                        rewrite_defined_names_address(ws.defined_names_mut(), |addr| {
+                            shift_cross_sheet_rows_in_formula(
+                                addr,
+                                &actual_sheet,
+                                *before_row,
+                                *count,
+                            )
+                        });
+                    }
+                }
+                rewrite_defined_names_address(book.defined_names_mut(), |addr| {
+                    shift_cross_sheet_rows_in_formula(addr, &actual_sheet, *before_row, *count)
+                });
+
+                let target_key = actual_sheet.to_ascii_lowercase();
+                explicit_cached = explicit_cached
+                    .into_iter()
+                    .map(|(s, c, r)| {
+                        if s == target_key && r >= *before_row {
+                            (s, c, r + *count)
+                        } else {
+                            (s, c, r)
+                        }
+                    })
+                    .collect();
 
                 resolved.push(ResolvedSheetPatchOp {
                     op: "insert_rows".to_string(),
@@ -1240,7 +1408,445 @@ fn apply_sheet_ops_to_workbook(
             }
         }
     }
+
+    // Invalidate stale cached `<v>` values on untouched dependent formula cells so
+    // neither the frontend nor calamine indexes outdated numbers after mutations.
+    for ws in book.sheet_collection_mut() {
+        let sheet_key = ws.name().to_ascii_lowercase();
+        for cell in ws.cells_mut() {
+            let col = cell.coordinate().col_num();
+            let row = cell.coordinate().row_num();
+            let cv = cell.cell_value_mut();
+            if cv.is_formula() && !explicit_cached.contains(&(sheet_key.clone(), col, row)) {
+                cv.set_formula_result_blank();
+            }
+        }
+    }
+
     Ok(resolved)
+}
+
+fn quote_excel_sheet_prefix(sheet: &str) -> String {
+    let simple = !sheet.is_empty()
+        && sheet
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && sheet
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+    if simple {
+        sheet.to_string()
+    } else {
+        format!("'{}'", sheet.replace('\'', "''"))
+    }
+}
+
+fn rewrite_sheet_name_in_formula(
+    formula: &str,
+    old_sheet: &str,
+    new_sheet: &str,
+) -> Option<String> {
+    let bytes = formula.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len + 16);
+    let mut i = 0usize;
+    let mut changed = false;
+
+    while i < len {
+        // Skip string literals `"..."` untouched (including `""` escapes).
+        if bytes[i] == b'"' {
+            out.push('"');
+            i += 1;
+            while i < len {
+                let ch = formula[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+                if ch == '"' {
+                    if i < len && bytes[i] == b'"' {
+                        out.push('"');
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Single-quoted sheet reference `'Sheet Name'!`.
+        if bytes[i] == b'\'' {
+            let start = i;
+            let mut j = i + 1;
+            let mut unescaped = String::new();
+            let mut closed = false;
+            while j < len {
+                let ch = formula[j..].chars().next().unwrap();
+                j += ch.len_utf8();
+                if ch == '\'' {
+                    if j < len && bytes[j] == b'\'' {
+                        unescaped.push('\'');
+                        j += 1;
+                    } else {
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    unescaped.push(ch);
+                }
+            }
+            if closed && j < len && bytes[j] == b'!' && unescaped.eq_ignore_ascii_case(old_sheet) {
+                out.push_str(&quote_excel_sheet_prefix(new_sheet));
+                out.push('!');
+                i = j + 1;
+                changed = true;
+                continue;
+            }
+            out.push_str(&formula[start..j]);
+            i = j;
+            continue;
+        }
+
+        // Unquoted sheet identifier `<ident>!` preceded by a delimiter or start.
+        let prev_is_boundary = i == 0
+            || matches!(
+                bytes[i - 1],
+                b'=' | b'+'
+                    | b'-'
+                    | b'*'
+                    | b'/'
+                    | b'^'
+                    | b'&'
+                    | b'<'
+                    | b'>'
+                    | b'('
+                    | b','
+                    | b';'
+                    | b':'
+                    | b' '
+                    | b'{'
+                    | b'['
+            );
+        if prev_is_boundary {
+            let mut j = i;
+            while j < len {
+                let ch = formula[j..].chars().next().unwrap();
+                if ch.is_alphanumeric() || ch == '_' || ch == '.' {
+                    j += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if j > i && j < len && bytes[j] == b'!' {
+                let ident = &formula[i..j];
+                if ident.eq_ignore_ascii_case(old_sheet) {
+                    out.push_str(&quote_excel_sheet_prefix(new_sheet));
+                    out.push('!');
+                    i = j + 1;
+                    changed = true;
+                    continue;
+                }
+            }
+        }
+
+        let ch = formula[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if changed {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn rewrite_defined_names_address<F>(names: &mut [DefinedName], mut f: F)
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    for dn in names.iter_mut() {
+        let addr = dn.address();
+        if let Some(updated) = f(&addr) {
+            let mut fresh = DefinedName::default();
+            fresh.set_name(dn.name().to_string());
+            if dn.has_local_sheet_id() {
+                fresh.set_local_sheet_id(dn.local_sheet_id());
+            }
+            if dn.hidden() {
+                fresh.set_hidden(true);
+            }
+            fresh.set_address(updated);
+            *dn = fresh;
+        }
+    }
+}
+
+fn shift_cross_sheet_rows_in_formula(
+    formula: &str,
+    target_sheet: &str,
+    before_row: u32,
+    count: u32,
+) -> Option<String> {
+    if count == 0 {
+        return None;
+    }
+    let bytes = formula.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len + 16);
+    let mut i = 0usize;
+    let mut changed = false;
+
+    while i < len {
+        // Skip string literals `"..."` untouched (including `""` escapes).
+        if bytes[i] == b'"' {
+            out.push('"');
+            i += 1;
+            while i < len {
+                let ch = formula[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+                if ch == '"' {
+                    if i < len && bytes[i] == b'"' {
+                        out.push('"');
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Single-quoted sheet reference `'Sheet Name'!`.
+        if bytes[i] == b'\'' {
+            let start = i;
+            let mut j = i + 1;
+            let mut unescaped = String::new();
+            let mut closed = false;
+            while j < len {
+                let ch = formula[j..].chars().next().unwrap();
+                j += ch.len_utf8();
+                if ch == '\'' {
+                    if j < len && bytes[j] == b'\'' {
+                        unescaped.push('\'');
+                        j += 1;
+                    } else {
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    unescaped.push(ch);
+                }
+            }
+            if closed && j < len && bytes[j] == b'!' && unescaped.eq_ignore_ascii_case(target_sheet)
+            {
+                let prefix_end = j + 1;
+                out.push_str(&formula[start..prefix_end]);
+                if let Some((shifted, replacement, consumed)) =
+                    shift_ref_after_bang(&formula[prefix_end..], before_row, count)
+                {
+                    if shifted {
+                        changed = true;
+                    }
+                    out.push_str(&replacement);
+                    i = prefix_end + consumed;
+                    continue;
+                }
+                i = prefix_end;
+                continue;
+            }
+            out.push_str(&formula[start..j]);
+            i = j;
+            continue;
+        }
+
+        // Unquoted sheet identifier `<ident>!` preceded by a delimiter or start.
+        let prev_is_boundary = i == 0
+            || matches!(
+                bytes[i - 1],
+                b'=' | b'+'
+                    | b'-'
+                    | b'*'
+                    | b'/'
+                    | b'^'
+                    | b'&'
+                    | b'<'
+                    | b'>'
+                    | b'('
+                    | b','
+                    | b';'
+                    | b':'
+                    | b' '
+                    | b'{'
+                    | b'['
+            );
+        if prev_is_boundary {
+            let mut j = i;
+            while j < len {
+                let ch = formula[j..].chars().next().unwrap();
+                if ch.is_alphanumeric() || ch == '_' || ch == '.' {
+                    j += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if j > i && j < len && bytes[j] == b'!' && formula[i..j].eq_ignore_ascii_case(target_sheet)
+            {
+                let prefix_end = j + 1;
+                out.push_str(&formula[i..prefix_end]);
+                if let Some((shifted, replacement, consumed)) =
+                    shift_ref_after_bang(&formula[prefix_end..], before_row, count)
+                {
+                    if shifted {
+                        changed = true;
+                    }
+                    out.push_str(&replacement);
+                    i = prefix_end + consumed;
+                    continue;
+                }
+                i = prefix_end;
+                continue;
+            }
+        }
+
+        let ch = formula[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if changed {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn try_parse_col_row_prefix(s: &str) -> Option<(usize, usize, u32)> {
+    let bytes = s.as_bytes();
+    let mut idx = 0usize;
+    if bytes.get(idx) == Some(&b'$') {
+        idx += 1;
+    }
+    let col_start = idx;
+    while idx < bytes.len() && idx - col_start < 3 && bytes[idx].is_ascii_alphabetic() {
+        idx += 1;
+    }
+    if idx == col_start {
+        return None;
+    }
+    if bytes.get(idx) == Some(&b'$') {
+        idx += 1;
+    }
+    let row_start = idx;
+    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+        idx += 1;
+    }
+    if idx == row_start {
+        return None;
+    }
+    if let Some(&next) = bytes.get(idx) {
+        if next.is_ascii_alphanumeric() || next == b'_' || next == b'!' || next == b'(' {
+            return None;
+        }
+    }
+    let row_num = s[row_start..idx].parse::<u32>().ok()?;
+    if row_num == 0 || row_num > MAX_XLSX_ROW {
+        return None;
+    }
+    Some((row_start, idx, row_num))
+}
+
+fn try_parse_dollar_digits_at(s: &str) -> Option<(usize, usize, u32)> {
+    let bytes = s.as_bytes();
+    let mut idx = 0usize;
+    if bytes.get(idx) == Some(&b'$') {
+        idx += 1;
+    }
+    let row_start = idx;
+    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+        idx += 1;
+    }
+    if idx == row_start {
+        return None;
+    }
+    if let Some(&next) = bytes.get(idx) {
+        if next.is_ascii_alphanumeric() || next == b'_' || next == b'!' || next == b'(' {
+            return None;
+        }
+    }
+    let row_num = s[row_start..idx].parse::<u32>().ok()?;
+    if row_num == 0 || row_num > MAX_XLSX_ROW {
+        return None;
+    }
+    Some((row_start, idx, row_num))
+}
+
+fn push_maybe_shifted_row(
+    buf: &mut String,
+    src: &str,
+    row_start: usize,
+    row_end: usize,
+    row_num: u32,
+    before_row: u32,
+    count: u32,
+) -> bool {
+    buf.push_str(&src[..row_start]);
+    if row_num >= before_row {
+        let next_row = row_num.saturating_add(count).min(MAX_XLSX_ROW);
+        buf.push_str(&next_row.to_string());
+        true
+    } else {
+        buf.push_str(&src[row_start..row_end]);
+        false
+    }
+}
+
+fn shift_ref_after_bang(after: &str, before_row: u32, count: u32) -> Option<(bool, String, usize)> {
+    if let Some((r1_start, r1_end, r1)) = try_parse_col_row_prefix(after) {
+        let mut out = String::new();
+        let mut changed =
+            push_maybe_shifted_row(&mut out, after, r1_start, r1_end, r1, before_row, count);
+        let mut consumed = r1_end;
+        if after[consumed..].starts_with(':') {
+            let tail = &after[consumed + 1..];
+            if let Some((r2_start, r2_end, r2)) = try_parse_col_row_prefix(tail) {
+                out.push(':');
+                if push_maybe_shifted_row(&mut out, tail, r2_start, r2_end, r2, before_row, count)
+                {
+                    changed = true;
+                }
+                consumed += 1 + r2_end;
+            }
+        }
+        return Some((changed, out, consumed));
+    }
+
+    if let Some((r1_start, r1_end, r1)) = try_parse_dollar_digits_at(after) {
+        if after[r1_end..].starts_with(':') {
+            let tail = &after[r1_end + 1..];
+            if let Some((r2_start, r2_end, r2)) = try_parse_dollar_digits_at(tail) {
+                let mut out = String::new();
+                let mut changed = push_maybe_shifted_row(
+                    &mut out,
+                    after,
+                    r1_start,
+                    r1_end,
+                    r1,
+                    before_row,
+                    count,
+                );
+                out.push(':');
+                if push_maybe_shifted_row(&mut out, tail, r2_start, r2_end, r2, before_row, count)
+                {
+                    changed = true;
+                }
+                return Some((changed, out, r1_end + 1 + r2_end));
+            }
+        }
+    }
+
+    None
 }
 
 fn apply_cached_formula_value(cv: &mut umya_spreadsheet::CellValue, cached: Option<&str>) {
@@ -1385,6 +1991,12 @@ pub(crate) fn column_index_to_letter(mut col_1based: u32) -> String {
 pub(crate) fn finalize_xlsx_recalc_and_calc_chain(zip_bytes: &[u8]) -> Result<Vec<u8>, String> {
     let mut archive = ZipArchive::new(Cursor::new(zip_bytes))
         .map_err(|err| format!("Failed to reopen serialized xlsx archive: {err}"))?;
+    let has_calc_chain = (0..archive.len()).any(|i| {
+        archive
+            .by_index(i)
+            .ok()
+            .is_some_and(|e| e.name().eq_ignore_ascii_case("xl/calcChain.xml"))
+    });
     let mut out_cursor = Cursor::new(Vec::with_capacity(zip_bytes.len() + 256));
     {
         let mut writer = ZipWriter::new(&mut out_cursor);
@@ -1409,6 +2021,33 @@ pub(crate) fn finalize_xlsx_recalc_and_calc_chain(zip_bytes: &[u8]) -> Result<Ve
                 writer
                     .write_all(patched.as_bytes())
                     .map_err(|err| format!("Failed to write xl/workbook.xml bytes: {err}"))?;
+            } else if has_calc_chain && name.eq_ignore_ascii_case("[Content_Types].xml") {
+                let mut xml = String::new();
+                entry
+                    .read_to_string(&mut xml)
+                    .map_err(|err| format!("Failed to read [Content_Types].xml: {err}"))?;
+                let patched = strip_xml_elements_matching(&xml, &["Override"], "calcChain.xml");
+                writer
+                    .start_file(&name, opts)
+                    .map_err(|err| format!("Failed to write [Content_Types].xml: {err}"))?;
+                writer
+                    .write_all(patched.as_bytes())
+                    .map_err(|err| format!("Failed to write [Content_Types].xml bytes: {err}"))?;
+            } else if has_calc_chain && name.eq_ignore_ascii_case("xl/_rels/workbook.xml.rels") {
+                let mut xml = String::new();
+                entry
+                    .read_to_string(&mut xml)
+                    .map_err(|err| format!("Failed to read xl/_rels/workbook.xml.rels: {err}"))?;
+                let patched =
+                    strip_xml_elements_matching(&xml, &["Relationship"], "calcChain.xml");
+                writer
+                    .start_file(&name, opts)
+                    .map_err(|err| format!("Failed to write xl/_rels/workbook.xml.rels: {err}"))?;
+                writer
+                    .write_all(patched.as_bytes())
+                    .map_err(|err| {
+                        format!("Failed to write xl/_rels/workbook.xml.rels bytes: {err}")
+                    })?;
             } else {
                 writer
                     .raw_copy_file(entry)
@@ -1422,32 +2061,105 @@ pub(crate) fn finalize_xlsx_recalc_and_calc_chain(zip_bytes: &[u8]) -> Result<Ve
     Ok(out_cursor.into_inner())
 }
 
+fn strip_xml_elements_matching(xml: &str, tag_names: &[&str], needle: &str) -> String {
+    let mut out = xml.to_string();
+    for tag in tag_names {
+        let needle_open = format!("<{tag}");
+        let mut rebuilt = String::with_capacity(out.len());
+        let mut cursor = 0usize;
+        while let Some(rel_start) = out[cursor..].find(&needle_open) {
+            let start = cursor + rel_start;
+            let after_name = start + needle_open.len();
+            let boundary_ok = out.as_bytes().get(after_name).is_none_or(|b| {
+                b.is_ascii_whitespace() || *b == b'>' || *b == b'/'
+            });
+            if !boundary_ok {
+                rebuilt.push_str(&out[cursor..after_name]);
+                cursor = after_name;
+                continue;
+            }
+            let Some(rel_end) = out[start..].find('>') else {
+                break;
+            };
+            let tag_end = start + rel_end + 1;
+            let span_end = if out[start..tag_end].ends_with("/>") {
+                tag_end
+            } else {
+                let close_tag = format!("</{tag}>");
+                out[tag_end..]
+                    .find(&close_tag)
+                    .map(|rel| tag_end + rel + close_tag.len())
+                    .unwrap_or(tag_end)
+            };
+            if out[start..span_end]
+                .to_ascii_lowercase()
+                .contains(&needle.to_ascii_lowercase())
+            {
+                rebuilt.push_str(&out[cursor..start]);
+            } else {
+                rebuilt.push_str(&out[cursor..span_end]);
+            }
+            cursor = span_end;
+        }
+        rebuilt.push_str(&out[cursor..]);
+        out = rebuilt;
+    }
+    out
+}
+
 fn ensure_full_calc_on_load_xml(xml: &str) -> String {
     if let Some(start) = xml.find("<calcPr") {
-        if let Some(rel_end) = xml[start..].find('>') {
-            let end = start + rel_end;
-            let tag = &xml[start..=end];
-            if tag.contains("fullCalcOnLoad=\"1\"") {
-                return xml.to_string();
+        let after_name = start + "<calcPr".len();
+        let valid_tag = xml.as_bytes().get(after_name).is_none_or(|b| {
+            b.is_ascii_whitespace() || *b == b'>' || *b == b'/'
+        });
+        if valid_tag {
+            if let Some(rel_end) = xml[start..].find('>') {
+                let end = start + rel_end;
+                let tag = &xml[start..=end];
+                if tag.contains("fullCalcOnLoad=\"1\"")
+                    || tag.contains("fullCalcOnLoad=\"true\"")
+                    || tag.contains("fullCalcOnLoad='1'")
+                    || tag.contains("fullCalcOnLoad='true'")
+                {
+                    return xml.to_string();
+                }
+                let updated_tag = if let Some(attr_idx) = tag.find("fullCalcOnLoad=") {
+                    let val_start = attr_idx + "fullCalcOnLoad=".len();
+                    let quote = tag.as_bytes().get(val_start).copied();
+                    if matches!(quote, Some(b'"' | b'\'')) {
+                        let q = quote.unwrap() as char;
+                        if let Some(rel_q_end) = tag[val_start + 1..].find(q) {
+                            format!(
+                                "{}fullCalcOnLoad=\"1\"{}",
+                                &tag[..attr_idx],
+                                &tag[val_start + 1 + rel_q_end + 1..]
+                            )
+                        } else {
+                            tag.to_string()
+                        }
+                    } else {
+                        tag.to_string()
+                    }
+                } else if tag.ends_with("/>") {
+                    format!("{} fullCalcOnLoad=\"1\"/>", &tag[..tag.len() - 2])
+                } else {
+                    format!("{} fullCalcOnLoad=\"1\">", &tag[..tag.len() - 1])
+                };
+                return format!("{}{}{}", &xml[..start], updated_tag, &xml[end + 1..]);
             }
-            let updated_tag = if tag.contains("fullCalcOnLoad=\"0\"") {
-                tag.replace("fullCalcOnLoad=\"0\"", "fullCalcOnLoad=\"1\"")
-            } else if tag.contains("fullCalcOnLoad=\"false\"") {
-                tag.replace("fullCalcOnLoad=\"false\"", "fullCalcOnLoad=\"1\"")
-            } else if tag.ends_with("/>") {
-                format!("{} fullCalcOnLoad=\"1\"/>", &tag[..tag.len() - 2])
-            } else {
-                format!("{} fullCalcOnLoad=\"1\">", &tag[..tag.len() - 1])
-            };
-            return format!("{}{}{}", &xml[..start], updated_tag, &xml[end + 1..]);
         }
     }
-    if let Some(close_idx) = xml.rfind("</workbook>") {
-        return format!(
-            "{}<calcPr calcId=\"122211\" fullCalcOnLoad=\"1\"/>{}",
-            &xml[..close_idx],
-            &xml[close_idx..]
-        );
+    // Respect CT_Workbook XSD element ordering: insert before <pivotCaches>,
+    // <smartTagPr>/<smartTagTypes>/<webPublishing>, <extLst>, or </workbook>.
+    for anchor in ["<pivotCaches", "<extLst", "</workbook>"] {
+        if let Some(idx) = xml.find(anchor) {
+            return format!(
+                "{}<calcPr calcId=\"122211\" fullCalcOnLoad=\"1\"/>{}",
+                &xml[..idx],
+                &xml[idx..]
+            );
+        }
     }
     xml.to_string()
 }
@@ -1563,16 +2275,21 @@ pub(crate) fn apply_docx_patches(
         .app_data_dir()
         .map_err(|err| format!("Failed to resolve app data dir: {err}"))?;
 
-    crate::file_watch::suppress_document_watch(&app, &doc_id);
-    let outcome = apply_docx_patches_to_file(&path, &app_data_dir, &doc_id, &patches, expected_modified)?;
-    crate::file_watch::record_internal_write(&app, &doc_id, outcome.file_size, outcome.modified);
+    let outcome = apply_docx_patches_inner(
+        &path,
+        &app_data_dir,
+        &doc_id,
+        &patches,
+        expected_modified,
+        Some(&app),
+    )?;
 
-    {
-        let conn = database
-            .conn
-            .lock()
-            .map_err(|_| "SQLite lock was poisoned".to_string())?;
-        update_doc_metadata_and_stale(&conn, &doc_id, outcome.file_size, outcome.modified)?;
+    if let Ok(conn) = database.conn.lock() {
+        if let Err(err) =
+            update_doc_metadata_and_stale(&conn, &doc_id, outcome.file_size, outcome.modified)
+        {
+            log::warn!("Non-fatal SQLite metadata update skip after docx save for {doc_id}: {err}");
+        }
     }
     let _ = crate::document_index::enqueue_document_reindex(doc_id, app);
     Ok(outcome)
@@ -1584,6 +2301,17 @@ pub(crate) fn apply_docx_patches_to_file(
     document_id: &str,
     patches: &[DocxPatchRequest],
     expected_modified: Option<u64>,
+) -> Result<ApplyOfficePatchesResult, String> {
+    apply_docx_patches_inner(path, app_data_dir, document_id, patches, expected_modified, None)
+}
+
+fn apply_docx_patches_inner(
+    path: &Path,
+    app_data_dir: &Path,
+    document_id: &str,
+    patches: &[DocxPatchRequest],
+    expected_modified: Option<u64>,
+    app: Option<&tauri::AppHandle>,
 ) -> Result<ApplyOfficePatchesResult, String> {
     let (disk_modified, _) = file_metadata_stats(path)?;
     if let Some(expected) = expected_modified {
@@ -1627,8 +2355,20 @@ pub(crate) fn apply_docx_patches_to_file(
     let patched_zip_bytes = rewrite_docx_document_xml_streaming(path, new_xml.as_bytes())?;
     let (backup_id, backup_count) =
         create_undo_backup_in_dir(app_data_dir, document_id, path, "docx")?;
-    atomic_write_bytes(path, &patched_zip_bytes, "docx")?;
+
+    if let Some(app_handle) = app {
+        crate::file_watch::suppress_document_watch(app_handle, document_id);
+    }
+    if let Err(err) = atomic_write_bytes(path, &patched_zip_bytes, "docx") {
+        if let Some(app_handle) = app {
+            crate::file_watch::clear_document_watch_suppression(app_handle, document_id);
+        }
+        return Err(err);
+    }
     let (modified, file_size) = file_metadata_stats(path)?;
+    if let Some(app_handle) = app {
+        crate::file_watch::record_internal_write(app_handle, document_id, file_size, modified);
+    }
 
     Ok(ApplyOfficePatchesResult {
         document_id: document_id.to_string(),
@@ -1651,6 +2391,10 @@ fn read_docx_document_xml(path: &Path) -> Result<String, String> {
     entry
         .read_to_string(&mut xml)
         .map_err(|err| format!("Failed to read word/document.xml: {err}"))?;
+    // Strip UTF-8 BOM because quick-xml's BOM removal does not advance buffer_position().
+    if let Some(stripped) = xml.strip_prefix('\u{FEFF}') {
+        xml = stripped.to_string();
+    }
     Ok(xml)
 }
 
@@ -1727,11 +2471,20 @@ fn build_patched_paragraph_xml(p: &ParsedDocxParagraph, new_text: &str) -> Strin
     out
 }
 
+fn is_legal_xml10_char(c: char) -> bool {
+    let cp = c as u32;
+    !matches!(
+        cp,
+        0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F | 0xFFFE | 0xFFFF
+    )
+}
+
 fn flush_wt_segment(out: &mut String, segment: &str) {
-    if segment.is_empty() {
+    let cleaned: String = segment.chars().filter(|&c| is_legal_xml10_char(c)).collect();
+    if cleaned.is_empty() {
         return;
     }
-    let escaped = quick_xml::escape::escape(segment);
+    let escaped = quick_xml::escape::escape(&cleaned);
     out.push_str("<w:t xml:space=\"preserve\">");
     out.push_str(&escaped);
     out.push_str("</w:t>");
@@ -1757,15 +2510,6 @@ fn resolve_and_validate_docx_patches(
         if patch.old_text == patch.new_text {
             return Err(format!(
                 "Patch {step} does nothing: oldText and newText are identical."
-            ));
-        }
-        if let Some(prior) = validated
-            .iter()
-            .position(|prev| !prev.new_text.is_empty() && prev.new_text.contains(&patch.old_text))
-        {
-            return Err(format!(
-                "Patch {step} targets text inserted by patch {}. Describe each edit against the original document.",
-                prior + 1
             ));
         }
 
@@ -1820,6 +2564,16 @@ fn resolve_and_validate_docx_patches(
                 para.index
             ));
         }
+        if let Some(prior) = validated.iter().position(|prev| {
+            prev.paragraph_index == para.index
+                && !prev.new_text.is_empty()
+                && prev.new_text.contains(&patch.old_text)
+        }) {
+            return Err(format!(
+                "Patch {step} targets text inserted by patch {}. Describe each edit against the original document.",
+                prior + 1
+            ));
+        }
 
         let before_text = working_texts[target_pos].clone();
         let resolved_old =
@@ -1856,34 +2610,58 @@ fn text_contains_ambiguous(body: &str, needle: &str) -> bool {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DocxElemKind {
+    Paragraph,
+    PPr,
+    Run,
+    RPr,
+    Text,
+    Del,
+    McFallback,
+    InstrText,
+    Other,
+}
+
+impl DocxElemKind {
+    fn from_tag(tag: &[u8]) -> Self {
+        match tag {
+            b"w:p" => Self::Paragraph,
+            b"w:pPr" => Self::PPr,
+            b"w:r" => Self::Run,
+            b"w:rPr" => Self::RPr,
+            b"w:t" => Self::Text,
+            b"w:del" => Self::Del,
+            b"mc:Fallback" => Self::McFallback,
+            b"w:instrText" | b"w:delInstrText" => Self::InstrText,
+            _ => Self::Other,
+        }
+    }
+}
+
 fn parse_docx_paragraphs(xml: &str) -> Result<Vec<ParsedDocxParagraph>, String> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
 
     let mut paragraphs = Vec::new();
-    let mut p_depth: usize = 0;
 
-    // Active outer paragraph state (only valid while p_depth >= 1).
+    // Active outer paragraph state (only valid while !stack.is_empty()).
+    let mut stack: Vec<DocxElemKind> = Vec::new();
     let mut p_start = 0usize;
     let mut p_open_tag_end = 0usize;
     let mut p_text = String::new();
     let mut nested_fallback_text = String::new();
     let mut role = "body".to_string();
     let mut ppr_xml: Option<String> = None;
-    let mut forbidden_reasons: Vec<&'static str> = Vec::new();
+    let mut forbidden_reasons: Vec<String> = Vec::new();
     let mut run_rprs: HashSet<String> = HashSet::new();
 
-    let mut in_ppr = false;
+    let mut ppr_depth: usize = 0;
     let mut ppr_start = 0usize;
-    let mut in_r = false;
-    let mut in_rpr = false;
+    let mut rpr_depth: usize = 0;
     let mut rpr_start = 0usize;
     let mut current_run_rpr = String::new();
     let mut current_run_has_content = false;
-    let mut in_t = false;
-    let mut del_depth: usize = 0;
-    let mut mc_fallback_depth: usize = 0;
-    let mut instr_depth: usize = 0;
 
     loop {
         let ev_start = reader.buffer_position() as usize;
@@ -1897,8 +2675,7 @@ fn parse_docx_paragraphs(xml: &str) -> Result<Vec<ParsedDocxParagraph>, String> 
                 let name = e.name();
                 let tag = name.as_ref();
                 if tag == b"w:p" {
-                    p_depth += 1;
-                    if p_depth == 1 {
+                    if stack.is_empty() {
                         p_start = ev_start;
                         p_open_tag_end = ev_end;
                         p_text.clear();
@@ -1907,135 +2684,252 @@ fn parse_docx_paragraphs(xml: &str) -> Result<Vec<ParsedDocxParagraph>, String> 
                         ppr_xml = None;
                         forbidden_reasons.clear();
                         run_rprs.clear();
-                        in_ppr = false;
-                        in_r = false;
-                        in_rpr = false;
+                        ppr_depth = 0;
+                        rpr_depth = 0;
                         current_run_rpr.clear();
                         current_run_has_content = false;
-                        in_t = false;
-                        del_depth = 0;
-                        mc_fallback_depth = 0;
-                        instr_depth = 0;
                     } else {
                         push_unique_reason(&mut forbidden_reasons, "nested_paragraph");
                     }
+                    stack.push(DocxElemKind::Paragraph);
                     continue;
                 }
 
-                if p_depth == 0 {
+                if stack.is_empty() {
                     continue;
                 }
 
-                if let Some(reason) = forbidden_tag_reason(tag) {
-                    push_unique_reason(&mut forbidden_reasons, reason);
-                }
-                if tag == b"w:del" {
-                    del_depth += 1;
-                } else if tag == b"mc:Fallback" {
-                    mc_fallback_depth += 1;
-                } else if tag == b"w:instrText" {
-                    instr_depth += 1;
-                }
+                let p_depth = stack
+                    .iter()
+                    .filter(|&&k| k == DocxElemKind::Paragraph)
+                    .count();
+                let suppressed = stack.iter().any(|k| {
+                    matches!(
+                        k,
+                        DocxElemKind::Del | DocxElemKind::McFallback | DocxElemKind::InstrText
+                    )
+                });
 
-                if p_depth == 1 {
-                    if tag == b"w:pPr" && !in_r {
-                        in_ppr = true;
-                        ppr_start = ev_start;
-                    } else if in_ppr && tag == b"w:pStyle" {
+                if ppr_depth > 0 {
+                    if tag == b"w:pPr" {
+                        ppr_depth += 1;
+                    } else if ppr_depth == 1
+                        && stack.as_slice() == [DocxElemKind::Paragraph, DocxElemKind::PPr]
+                        && tag == b"w:pStyle"
+                    {
                         if let Some(style) = xml_attr_value(e, b"w:val") {
                             if style.starts_with("Heading") || style.starts_with("Title") {
                                 role = "heading".to_string();
                             }
                         }
-                    } else if tag == b"w:r" && !in_rpr && !in_ppr {
-                        in_r = true;
-                        current_run_rpr.clear();
-                        current_run_has_content = false;
-                    } else if in_r && tag == b"w:rPr" {
-                        in_rpr = true;
-                        rpr_start = ev_start;
-                    } else if in_r
-                        && !in_rpr
-                        && del_depth == 0
-                        && mc_fallback_depth == 0
-                        && instr_depth == 0
-                    {
-                        match tag {
-                            b"w:t" => {
-                                in_t = true;
+                    }
+                    if is_revision_markup_tag(tag) {
+                        push_unique_reason(&mut forbidden_reasons, &disallowed_tag_reason(tag));
+                    }
+                } else if rpr_depth > 0 {
+                    if tag == b"w:rPr" {
+                        rpr_depth += 1;
+                    }
+                    if is_revision_markup_tag(tag) {
+                        push_unique_reason(&mut forbidden_reasons, &disallowed_tag_reason(tag));
+                    }
+                } else if stack.as_slice() == [DocxElemKind::Paragraph] {
+                    match tag {
+                        b"w:pPr" => {
+                            if ppr_xml.is_some() {
+                                push_unique_reason(&mut forbidden_reasons, "multiple_pPr");
+                            }
+                            ppr_depth = 1;
+                            ppr_start = ev_start;
+                        }
+                        b"w:r" => {
+                            current_run_rpr.clear();
+                            current_run_has_content = false;
+                        }
+                        b"w:proofErr" => {}
+                        _ => {
+                            push_unique_reason(&mut forbidden_reasons, &disallowed_tag_reason(tag));
+                        }
+                    }
+                } else if stack.as_slice() == [DocxElemKind::Paragraph, DocxElemKind::Run] {
+                    match tag {
+                        b"w:rPr" => {
+                            rpr_depth = 1;
+                            rpr_start = ev_start;
+                        }
+                        b"w:t" => {
+                            if !suppressed {
                                 current_run_has_content = true;
                             }
-                            b"w:tab" => {
+                        }
+                        b"w:tab" => {
+                            if !suppressed {
                                 p_text.push('\t');
                                 current_run_has_content = true;
                             }
-                            b"w:br" | b"w:cr" => {
+                        }
+                        b"w:cr" => {
+                            if !suppressed {
                                 p_text.push('\n');
                                 current_run_has_content = true;
                             }
+                        }
+                        b"w:lastRenderedPageBreak" => {}
+                        b"w:br" => {
+                            let br_type = xml_attr_value(e, b"w:type");
+                            if !br_type
+                                .as_deref()
+                                .map_or(true, |val| val == "textWrapping")
+                            {
+                                push_unique_reason(&mut forbidden_reasons, "w:br_break");
+                            }
+                            if !suppressed {
+                                p_text.push('\n');
+                                current_run_has_content = true;
+                            }
+                        }
+                        _ => {
+                            push_unique_reason(&mut forbidden_reasons, &disallowed_tag_reason(tag));
+                        }
+                    }
+                } else {
+                    if forbidden_reasons.is_empty() || is_revision_markup_tag(tag) {
+                        push_unique_reason(&mut forbidden_reasons, &disallowed_tag_reason(tag));
+                    }
+                    if p_depth == 1 && !suppressed {
+                        match tag {
+                            b"w:tab" => p_text.push('\t'),
+                            b"w:cr" | b"w:br" => p_text.push('\n'),
                             _ => {}
                         }
                     }
-                } else if p_depth > 1
-                    && tag == b"w:t"
-                    && del_depth == 0
-                    && mc_fallback_depth == 0
-                    && instr_depth == 0
-                {
-                    in_t = true;
                 }
+
+                stack.push(DocxElemKind::from_tag(tag));
             }
             Event::Empty(ref e) => {
                 let name = e.name();
                 let tag = name.as_ref();
-                if p_depth == 0 {
+                if stack.is_empty() {
                     continue;
                 }
                 if tag == b"w:p" {
                     push_unique_reason(&mut forbidden_reasons, "nested_paragraph");
                     continue;
                 }
-                if let Some(reason) = forbidden_tag_reason(tag) {
-                    push_unique_reason(&mut forbidden_reasons, reason);
-                }
 
-                if p_depth == 1 {
-                    if tag == b"w:pPr" && !in_r {
-                        ppr_xml = Some(xml[ev_start..ev_end].to_string());
-                    } else if in_ppr && tag == b"w:pStyle" {
+                let p_depth = stack
+                    .iter()
+                    .filter(|&&k| k == DocxElemKind::Paragraph)
+                    .count();
+                let suppressed = stack.iter().any(|k| {
+                    matches!(
+                        k,
+                        DocxElemKind::Del | DocxElemKind::McFallback | DocxElemKind::InstrText
+                    )
+                });
+
+                if ppr_depth > 0 {
+                    if ppr_depth == 1
+                        && stack.as_slice() == [DocxElemKind::Paragraph, DocxElemKind::PPr]
+                        && tag == b"w:pStyle"
+                    {
                         if let Some(style) = xml_attr_value(e, b"w:val") {
                             if style.starts_with("Heading") || style.starts_with("Title") {
                                 role = "heading".to_string();
                             }
                         }
-                    } else if in_r && tag == b"w:rPr" {
-                        current_run_rpr.clear(); // empty <w:rPr/> equals default/no rPr
-                    } else if in_r
-                        && !in_rpr
-                        && del_depth == 0
-                        && mc_fallback_depth == 0
-                        && instr_depth == 0
-                    {
-                        match tag {
-                            b"w:t" => {
+                    }
+                    if is_revision_markup_tag(tag) {
+                        push_unique_reason(&mut forbidden_reasons, &disallowed_tag_reason(tag));
+                    }
+                } else if rpr_depth > 0 {
+                    if is_revision_markup_tag(tag) {
+                        push_unique_reason(&mut forbidden_reasons, &disallowed_tag_reason(tag));
+                    }
+                } else if stack.as_slice() == [DocxElemKind::Paragraph] {
+                    match tag {
+                        b"w:pPr" => {
+                            if ppr_xml.is_some() {
+                                push_unique_reason(&mut forbidden_reasons, "multiple_pPr");
+                            } else {
+                                ppr_xml = Some(xml[ev_start..ev_end].to_string());
+                            }
+                        }
+                        b"w:r" | b"w:proofErr" => {}
+                        _ => {
+                            push_unique_reason(&mut forbidden_reasons, &disallowed_tag_reason(tag));
+                        }
+                    }
+                } else if stack.as_slice() == [DocxElemKind::Paragraph, DocxElemKind::Run] {
+                    match tag {
+                        b"w:rPr" => {
+                            current_run_rpr.clear();
+                        }
+                        b"w:t" => {
+                            if !suppressed {
                                 current_run_has_content = true;
                             }
-                            b"w:tab" => {
+                        }
+                        b"w:tab" => {
+                            if !suppressed {
                                 p_text.push('\t');
                                 current_run_has_content = true;
                             }
-                            b"w:br" | b"w:cr" => {
+                        }
+                        b"w:cr" => {
+                            if !suppressed {
                                 p_text.push('\n');
                                 current_run_has_content = true;
                             }
+                        }
+                        b"w:lastRenderedPageBreak" => {}
+                        b"w:br" => {
+                            let br_type = xml_attr_value(e, b"w:type");
+                            if !br_type
+                                .as_deref()
+                                .map_or(true, |val| val == "textWrapping")
+                            {
+                                push_unique_reason(&mut forbidden_reasons, "w:br_break");
+                            }
+                            if !suppressed {
+                                p_text.push('\n');
+                                current_run_has_content = true;
+                            }
+                        }
+                        _ => {
+                            push_unique_reason(&mut forbidden_reasons, &disallowed_tag_reason(tag));
+                        }
+                    }
+                } else {
+                    if forbidden_reasons.is_empty() || is_revision_markup_tag(tag) {
+                        push_unique_reason(&mut forbidden_reasons, &disallowed_tag_reason(tag));
+                    }
+                    if p_depth == 1 && !suppressed {
+                        match tag {
+                            b"w:tab" => p_text.push('\t'),
+                            b"w:cr" | b"w:br" => p_text.push('\n'),
                             _ => {}
                         }
                     }
                 }
             }
             Event::Text(ref e) => {
-                if in_t && del_depth == 0 && mc_fallback_depth == 0 && instr_depth == 0 {
+                if stack.last() == Some(&DocxElemKind::Text)
+                    && ppr_depth == 0
+                    && rpr_depth == 0
+                    && !stack.iter().any(|k| {
+                        matches!(
+                            k,
+                            DocxElemKind::Del | DocxElemKind::McFallback | DocxElemKind::InstrText
+                        )
+                    })
+                {
                     if let Ok(text) = e.xml_content(XmlVersion::Implicit1_0) {
+                        let p_depth = stack
+                            .iter()
+                            .filter(|&&k| k == DocxElemKind::Paragraph)
+                            .count();
                         if p_depth == 1 {
                             p_text.push_str(&text);
                         } else if p_depth > 1 {
@@ -2045,8 +2939,21 @@ fn parse_docx_paragraphs(xml: &str) -> Result<Vec<ParsedDocxParagraph>, String> 
                 }
             }
             Event::GeneralRef(ref e) => {
-                if in_t && del_depth == 0 && mc_fallback_depth == 0 && instr_depth == 0 {
+                if stack.last() == Some(&DocxElemKind::Text)
+                    && ppr_depth == 0
+                    && rpr_depth == 0
+                    && !stack.iter().any(|k| {
+                        matches!(
+                            k,
+                            DocxElemKind::Del | DocxElemKind::McFallback | DocxElemKind::InstrText
+                        )
+                    })
+                {
                     if let Some(resolved) = resolve_xml_entity(e) {
+                        let p_depth = stack
+                            .iter()
+                            .filter(|&&k| k == DocxElemKind::Paragraph)
+                            .count();
                         if p_depth == 1 {
                             p_text.push_str(&resolved);
                         } else if p_depth > 1 {
@@ -2058,85 +2965,65 @@ fn parse_docx_paragraphs(xml: &str) -> Result<Vec<ParsedDocxParagraph>, String> 
             Event::End(ref e) => {
                 let name = e.name();
                 let tag = name.as_ref();
-                if p_depth == 0 {
+                if stack.is_empty() {
                     continue;
                 }
+                let popped = stack.pop().unwrap_or(DocxElemKind::Other);
+                if stack.is_empty() && popped == DocxElemKind::Paragraph {
+                    let effective_text = if !p_text.trim().is_empty() {
+                        p_text.clone()
+                    } else if !nested_fallback_text.trim().is_empty() {
+                        nested_fallback_text.clone()
+                    } else {
+                        String::new()
+                    };
 
-                if tag == b"w:p" {
-                    if p_depth == 1 {
-                        let effective_text = if !p_text.trim().is_empty() {
-                            p_text.clone()
-                        } else if !nested_fallback_text.trim().is_empty() {
-                            nested_fallback_text.clone()
+                    if !effective_text.trim().is_empty() {
+                        if run_rprs.len() > 1 {
+                            push_unique_reason(
+                                &mut forbidden_reasons,
+                                "multiple_distinct_run_styles",
+                            );
+                        }
+                        let editable = forbidden_reasons.is_empty();
+                        let reason = if editable {
+                            None
                         } else {
-                            String::new()
+                            Some(forbidden_reasons.join(", "))
                         };
+                        let single_rpr = run_rprs.iter().find(|s| !s.is_empty()).cloned();
 
-                        if !effective_text.trim().is_empty() {
-                            if run_rprs.len() > 1 {
-                                push_unique_reason(
-                                    &mut forbidden_reasons,
-                                    "multiple_distinct_run_styles",
-                                );
-                            }
-                            let editable = forbidden_reasons.is_empty();
-                            let reason = if editable {
-                                None
-                            } else {
-                                Some(forbidden_reasons.join(", "))
-                            };
-                            let single_rpr = run_rprs
-                                .iter()
-                                .find(|s| !s.is_empty())
-                                .cloned();
-
-                            paragraphs.push(ParsedDocxParagraph {
-                                index: paragraphs.len() + 1,
-                                role: role.clone(),
-                                text: effective_text,
-                                editable,
-                                reason,
-                                byte_start: p_start,
-                                byte_end: ev_end,
-                                open_tag: xml[p_start..p_open_tag_end].to_string(),
-                                ppr_xml: ppr_xml.clone(),
-                                single_rpr,
-                            });
-                        }
-                    }
-                    p_depth -= 1;
-                    if p_depth == 1 {
-                        // Resuming outer paragraph after nested <w:p> (e.g. textbox).
-                        in_t = false;
+                        paragraphs.push(ParsedDocxParagraph {
+                            index: paragraphs.len() + 1,
+                            role: role.clone(),
+                            text: effective_text,
+                            editable,
+                            reason,
+                            byte_start: p_start,
+                            byte_end: ev_end,
+                            open_tag: xml[p_start..p_open_tag_end].to_string(),
+                            ppr_xml: ppr_xml.clone(),
+                            single_rpr,
+                        });
                     }
                     continue;
                 }
 
-                if tag == b"w:del" {
-                    del_depth = del_depth.saturating_sub(1);
-                } else if tag == b"mc:Fallback" {
-                    mc_fallback_depth = mc_fallback_depth.saturating_sub(1);
-                } else if tag == b"w:instrText" {
-                    instr_depth = instr_depth.saturating_sub(1);
-                }
-
-                if p_depth == 1 {
-                    if tag == b"w:pPr" && in_ppr {
+                if ppr_depth > 0 && tag == b"w:pPr" {
+                    ppr_depth -= 1;
+                    if ppr_depth == 0 {
                         ppr_xml = Some(xml[ppr_start..ev_end].to_string());
-                        in_ppr = false;
-                    } else if tag == b"w:rPr" && in_rpr {
-                        current_run_rpr = canonical_rpr_xml(&xml[rpr_start..ev_end]);
-                        in_rpr = false;
-                    } else if tag == b"w:t" {
-                        in_t = false;
-                    } else if tag == b"w:r" && in_r {
-                        if current_run_has_content {
-                            run_rprs.insert(current_run_rpr.clone());
-                        }
-                        in_r = false;
                     }
-                } else if p_depth > 1 && tag == b"w:t" {
-                    in_t = false;
+                } else if rpr_depth > 0 && tag == b"w:rPr" {
+                    rpr_depth -= 1;
+                    if rpr_depth == 0 {
+                        current_run_rpr = canonical_rpr_xml(&xml[rpr_start..ev_end]);
+                    }
+                } else if popped == DocxElemKind::Run
+                    && stack.as_slice() == [DocxElemKind::Paragraph]
+                    && current_run_has_content
+                {
+                    run_rprs.insert(current_run_rpr.clone());
                 }
             }
             Event::Eof => break,
@@ -2147,30 +3034,36 @@ fn parse_docx_paragraphs(xml: &str) -> Result<Vec<ParsedDocxParagraph>, String> 
     Ok(paragraphs)
 }
 
-fn forbidden_tag_reason(tag: &[u8]) -> Option<&'static str> {
+fn is_revision_markup_tag(tag: &[u8]) -> bool {
+    tag == b"w:ins" || tag == b"w:del" || tag.ends_with(b"Change")
+}
+
+fn disallowed_tag_reason(tag: &[u8]) -> String {
     match tag {
-        b"w:hyperlink" => Some("w:hyperlink"),
-        b"w:drawing" => Some("w:drawing"),
-        b"w:pict" => Some("w:pict"),
-        b"v:shape" | b"v:textbox" | b"v:imagedata" => Some("v:shape"),
-        b"w:ins" => Some("w:ins"),
-        b"w:del" | b"w:delText" => Some("w:del"),
+        b"w:hyperlink" => "w:hyperlink".to_string(),
+        b"w:drawing" => "w:drawing".to_string(),
+        b"w:pict" => "w:pict".to_string(),
+        b"v:shape" | b"v:textbox" | b"v:imagedata" => "v:shape".to_string(),
+        b"w:ins" => "w:ins".to_string(),
+        b"w:del" | b"w:delText" => "w:del".to_string(),
         b"w:commentRangeStart" | b"w:commentRangeEnd" | b"w:commentReference" => {
-            Some("w:commentRange")
+            "w:commentRange".to_string()
         }
-        b"w:fldChar" => Some("w:fldChar"),
-        b"w:instrText" | b"w:fldSimple" => Some("w:instrText"),
-        b"m:oMath" | b"m:oMathPara" => Some("m:oMath"),
-        b"w:txbxContent" => Some("w:txbxContent"),
-        b"mc:AlternateContent" => Some("mc:AlternateContent"),
-        b"w:sdt" => Some("w:sdt"),
-        _ => None,
+        b"w:fldChar" => "w:fldChar".to_string(),
+        b"w:instrText" | b"w:fldSimple" | b"w:delInstrText" => "w:instrText".to_string(),
+        b"m:oMath" | b"m:oMathPara" => "m:oMath".to_string(),
+        b"w:txbxContent" => "w:txbxContent".to_string(),
+        b"mc:AlternateContent" => "mc:AlternateContent".to_string(),
+        b"w:sdt" => "w:sdt".to_string(),
+        _ => std::str::from_utf8(tag)
+            .map(|s| s.to_string())
+            .unwrap_or_else(|_| "unsupported_element".to_string()),
     }
 }
 
-fn push_unique_reason(list: &mut Vec<&'static str>, reason: &'static str) {
-    if !list.contains(&reason) {
-        list.push(reason);
+fn push_unique_reason(list: &mut Vec<String>, reason: &str) {
+    if !list.iter().any(|existing| existing == reason) {
+        list.push(reason.to_string());
     }
 }
 
@@ -2763,6 +3656,305 @@ mod tests {
         assert_eq!(preview.resolved_ops.len(), 1);
         assert_eq!(preview.resolved_ops[0].before_value.as_deref(), Some("100"));
         assert_eq!(preview.resolved_ops[0].after_value.as_deref(), Some("250"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xlsx_multi_sheet_insert_rows_rename_stale_cache_and_calc_chain_cleanup() {
+        let dir = temp_test_dir("xlsx-multisheet");
+        let app_data = dir.join("app_data");
+        let xlsx_path = dir.join("multisheet.xlsx");
+
+        let mut book = umya_spreadsheet::new_file();
+        book.sheet_mut(0).unwrap().set_name("Data Source");
+        book.new_sheet("Summary").unwrap();
+
+        {
+            let src = book.sheet_by_name_mut("Data Source").unwrap();
+            src.cell_mut("B2").set_value_number(10);
+            src.cell_mut("B3").set_value_number(20);
+            src.cell_mut("B4").set_value_number(30);
+        }
+        {
+            let summary = book.sheet_by_name_mut("Summary").unwrap();
+            summary.cell_mut("A1").set_value("Total");
+            let b1 = summary.cell_mut("B1");
+            b1.set_formula("=SUM('Data Source'!B2:B4)");
+            b1.set_formula_result_number(60.0);
+            let b2 = summary.cell_mut("B2");
+            b2.set_formula("=IF('Data Source'!B2>0, \"'Data Source'!B2\", 0)");
+            b2.set_formula_result_string("'Data Source'!B2");
+            summary.cell_mut("B3").set_value("SummaryRow3");
+            let b4 = summary.cell_mut("B4");
+            b4.set_formula("=Summary!B3");
+        }
+        let mut dn = DefinedName::default();
+        dn.set_name("DataRange");
+        dn.set_address("'Data Source'!$B$2:$B$4");
+        book.add_defined_names(dn);
+
+        let mut raw_buf = Cursor::new(Vec::new());
+        umya_spreadsheet::writer::xlsx::write_writer(&book, &mut raw_buf).unwrap();
+
+        // Inject calcChain.xml, its Content_Types override, rels entry, and fullCalcOnLoad="true".
+        let mut src_zip = ZipArchive::new(Cursor::new(raw_buf.into_inner())).unwrap();
+        let file = File::create(&xlsx_path).unwrap();
+        let mut writer = ZipWriter::new(file);
+        for i in 0..src_zip.len() {
+            let mut entry = src_zip.by_index(i).unwrap();
+            let name = entry.name().to_string();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            drop(entry);
+            if name == "[Content_Types].xml" {
+                let s = String::from_utf8(data).unwrap().replacen(
+                    "</Types>",
+                    "<Override PartName=\"/xl/calcChain.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml\"/></Types>",
+                    1,
+                );
+                data = s.into_bytes();
+            } else if name == "xl/_rels/workbook.xml.rels" {
+                let s = String::from_utf8(data).unwrap().replacen(
+                    "</Relationships>",
+                    "<Relationship Id=\"rId99\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain\" Target=\"calcChain.xml\"/></Relationships>",
+                    1,
+                );
+                data = s.into_bytes();
+            } else if name == "xl/workbook.xml" {
+                let s = String::from_utf8(data).unwrap().replacen(
+                    "</workbook>",
+                    "<calcPr calcId=\"1\" fullCalcOnLoad=\"true\"/></workbook>",
+                    1,
+                );
+                data = s.into_bytes();
+            }
+            writer
+                .start_file(&name, SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(&data).unwrap();
+        }
+        writer
+            .start_file("xl/calcChain.xml", SimpleFileOptions::default())
+            .unwrap();
+        writer
+            .write_all(b"<calcChain><c r=\"B1\" i=\"2\"/></calcChain>")
+            .unwrap();
+        writer.finish().unwrap();
+
+        // Insert 2 rows before row 2 in "Data Source", rename it, and update an input cell.
+        let ops = vec![
+            SheetPatchOp::InsertRows {
+                sheet: "Data Source".to_string(),
+                before_row: 2,
+                count: 2,
+            },
+            SheetPatchOp::RenameSheet {
+                from: "Data Source".to_string(),
+                to: "Revenue Sheet".to_string(),
+            },
+            SheetPatchOp::RenameSheet {
+                from: "Summary".to_string(),
+                to: "Overview".to_string(),
+            },
+            SheetPatchOp::SetCell {
+                sheet: "Revenue Sheet".to_string(),
+                cell: "B4".to_string(),
+                value: "99".to_string(),
+                cached_value: None,
+            },
+        ];
+        apply_xlsx_patches_to_file(&xlsx_path, &app_data, "doc-ms", &ops, None).unwrap();
+
+        // Check updated workbook structure via umya.
+        let updated = umya_spreadsheet::reader::xlsx::read(&xlsx_path).unwrap();
+        let overview = updated.sheet_by_name("Overview").unwrap();
+        // Other sheet rows were NOT shifted by InsertRows on Data Source!
+        assert_eq!(overview.cell_value("B3").value(), "SummaryRow3");
+        // Untouched formulas had cross-sheet refs shifted & renamed, and string literals preserved!
+        let f1 = overview.cell_value("B1").formula();
+        assert_eq!(f1, "=SUM('Revenue Sheet'!B4:B6)", "got {f1}");
+        let f2 = overview.cell_value("B2").formula();
+        assert_eq!(
+            f2,
+            "=IF('Revenue Sheet'!B4>0, \"'Data Source'!B2\", 0)",
+            "got {f2}"
+        );
+        // Formula referencing renamed local sheet updated too.
+        assert_eq!(overview.cell_value("B4").formula(), "=Overview!B3");
+        // Untouched formula cell stale cached values were cleared!
+        assert!(
+            overview.cell_value("B1").value().is_empty(),
+            "stale cached value on B1 must be blanked, got {:?}",
+            overview.cell_value("B1").value()
+        );
+        // DefinedName was both row-shifted and sheet-renamed cleanly (note: on read-back,
+        // umya moves sheet-referencing DefinedNames onto the referenced Worksheet).
+        let dn = updated
+            .defined_names()
+            .iter()
+            .chain(
+                updated
+                    .sheet_collection_no_check()
+                    .iter()
+                    .flat_map(|s| s.defined_names().iter()),
+            )
+            .find(|d| d.name() == "DataRange")
+            .unwrap();
+        assert_eq!(dn.address(), "'Revenue Sheet'!$B$4:$B$6");
+
+        // Verify OPC cleanup of calcChain.xml references & no duplicate fullCalcOnLoad attr.
+        let mut archive = ZipArchive::new(File::open(&xlsx_path).unwrap()).unwrap();
+        assert!(archive.by_name("xl/calcChain.xml").is_err());
+        let mut ct = String::new();
+        archive
+            .by_name("[Content_Types].xml")
+            .unwrap()
+            .read_to_string(&mut ct)
+            .unwrap();
+        assert!(!ct.contains("calcChain.xml"), "{ct}");
+        let mut rels = String::new();
+        archive
+            .by_name("xl/_rels/workbook.xml.rels")
+            .unwrap()
+            .read_to_string(&mut rels)
+            .unwrap();
+        assert!(!rels.contains("calcChain.xml"), "{rels}");
+        let mut wb_xml = String::new();
+        archive
+            .by_name("xl/workbook.xml")
+            .unwrap()
+            .read_to_string(&mut wb_xml)
+            .unwrap();
+        assert_eq!(wb_xml.matches("fullCalcOnLoad=").count(), 1, "{wb_xml}");
+
+        // Second consecutive patch + two consecutive restore_office_backup_inner calls pop stack!
+        apply_xlsx_patches_to_file(
+            &xlsx_path,
+            &app_data,
+            "doc-ms",
+            &[SheetPatchOp::SetCell {
+                sheet: "Revenue Sheet".to_string(),
+                cell: "B4".to_string(),
+                value: "123".to_string(),
+                cached_value: None,
+            }],
+            None,
+        )
+        .unwrap();
+        assert_eq!(list_undo_backups_in_dir(&app_data, "doc-ms").len(), 2);
+
+        restore_office_backup_inner(&xlsx_path, &app_data, "doc-ms", None, "xlsx", None).unwrap();
+        assert_eq!(list_undo_backups_in_dir(&app_data, "doc-ms").len(), 1);
+        let after_first_undo = umya_spreadsheet::reader::xlsx::read(&xlsx_path).unwrap();
+        assert_eq!(
+            after_first_undo
+                .sheet_by_name("Revenue Sheet")
+                .unwrap()
+                .cell_value("B4")
+                .value(),
+            "99"
+        );
+
+        restore_office_backup_inner(&xlsx_path, &app_data, "doc-ms", None, "xlsx", None).unwrap();
+        assert!(list_undo_backups_in_dir(&app_data, "doc-ms").is_empty());
+        let after_second_undo = umya_spreadsheet::reader::xlsx::read(&xlsx_path).unwrap();
+        assert_eq!(
+            after_second_undo
+                .sheet_by_name("Data Source")
+                .unwrap()
+                .cell_value("B2")
+                .value(),
+            "10"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn docx_bom_cjk_allowlist_control_chars_and_cross_paragraph_patches() {
+        let dir = temp_test_dir("docx-audit");
+        let app_data = dir.join("app_data");
+        let docx_path = dir.join("audit.docx");
+
+        // Prepend UTF-8 BOM + include CJK + harmless wrappers + disallowed tags.
+        let xml = "\u{FEFF}<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">\n  <w:body>\n\
+    <w:p><w:r><w:t>第一段 Alpha</w:t><w:lastRenderedPageBreak/></w:r><w:proofErr w:type=\"spellStart\"/><w:r><w:t> Content</w:t></w:r></w:p>\n\
+    <w:p><w:r><w:t>Revenue Summary</w:t></w:r></w:p>\n\
+    <w:p><w:r><w:t>See footnote</w:t><w:footnoteReference w:id=\"1\"/></w:r></w:p>\n\
+    <w:p><w:bookmarkStart w:id=\"0\" w:name=\"BM1\"/><w:r><w:t>Bookmarked</w:t></w:r><w:bookmarkEnd w:id=\"0\"/></w:p>\n\
+    <w:p><w:r><w:t>Before break</w:t><w:br w:type=\"page\"/><w:t>After break</w:t></w:r></w:p>\n\
+    <w:p><w:pPr><w:pStyle w:val=\"BodyText\"/><w:pPrChange w:id=\"9\"><w:pPr><w:pStyle w:val=\"Normal\"/></w:pPr></w:pPrChange></w:pPr><w:r><w:t>Revised style</w:t></w:r></w:p>\n\
+    <w:p><w:r><w:t>Soft wrap</w:t><w:br/><w:t>Line two</w:t></w:r></w:p>\n\
+  </w:body>\n</w:document>";
+        write_test_docx(&docx_path, xml);
+
+        let items = extract_docx_paragraphs_for_edit(&docx_path).unwrap();
+        assert_eq!(items.len(), 7);
+        // P1 has proofErr + lastRenderedPageBreak -> allowed & editable!
+        assert!(items[0].editable, "P1 reason: {:?}", items[0].reason);
+        assert_eq!(items[0].text, "第一段 Alpha Content");
+        // P2 plain -> editable.
+        assert!(items[1].editable);
+        // P3 footnoteReference -> read-only.
+        assert!(!items[2].editable);
+        // P4 bookmarkStart -> read-only.
+        assert!(!items[3].editable);
+        // P5 <w:br w:type="page"/> -> read-only.
+        assert!(!items[4].editable);
+        // P6 <w:pPrChange> with nested <w:pPr> -> read-only, and active pPr captured cleanly.
+        assert!(!items[5].editable);
+        // P7 <w:br/> (no type / textWrapping) -> editable!
+        assert!(items[6].editable, "P7 reason: {:?}", items[6].reason);
+
+        // Patch 1 changes P1 to contain "Revenue Summary" while Patch 2 edits original P2 "Revenue Summary".
+        // Cascade guard is paragraph-scoped, AND illegal XML 1.0 control chars are stripped!
+        apply_docx_patches_to_file(
+            &docx_path,
+            &app_data,
+            "doc-audit",
+            &[
+                DocxPatchRequest {
+                    paragraph_index: Some(1),
+                    old_text: "第一段 Alpha Content".to_string(),
+                    new_text: "Revenue Summary\u{0000}\u{0007} Updated\nLine".to_string(),
+                },
+                DocxPatchRequest {
+                    paragraph_index: Some(2),
+                    old_text: "Revenue Summary".to_string(),
+                    new_text: "Final Overview".to_string(),
+                },
+            ],
+            None,
+        )
+        .unwrap();
+
+        let after = extract_docx_paragraphs_for_edit(&docx_path).unwrap();
+        assert_eq!(after[0].text, "Revenue Summary Updated\nLine");
+        assert_eq!(after[1].text, "Final Overview");
+
+        // Same-paragraph cascade MUST still be rejected.
+        let cascade_err = apply_docx_patches_to_file(
+            &docx_path,
+            &app_data,
+            "doc-audit",
+            &[
+                DocxPatchRequest {
+                    paragraph_index: Some(2),
+                    old_text: "Final Overview".to_string(),
+                    new_text: "Target Token".to_string(),
+                },
+                DocxPatchRequest {
+                    paragraph_index: Some(2),
+                    old_text: "Target Token".to_string(),
+                    new_text: "Double".to_string(),
+                },
+            ],
+            None,
+        )
+        .unwrap_err();
+        assert!(cascade_err.contains("targets text inserted by patch 1"), "{cascade_err}");
 
         let _ = fs::remove_dir_all(&dir);
     }

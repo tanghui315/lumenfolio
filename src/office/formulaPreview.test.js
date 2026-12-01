@@ -129,3 +129,20 @@ test('createFormulaEvaluator supports on-demand dependency preloading', async ()
   assert.equal(result.ok, true)
   assert.equal(result.displayValue, '100')
 })
+
+test('evaluateFormula evaluates cell entries carrying formulas in value or rawValue', async () => {
+  const sheets = {
+    Sheet1: {
+      '1,1': { value: 12 },
+      '2,1': { rawValue: '=A1*2' },
+      '3,1': { value: '=SUM(A1:A2)' },
+    },
+  }
+  const res = await evaluateFormula('=A3+4', {
+    activeSheet: 'Sheet1',
+    getCell: (sheet, row, col) => sheets[sheet]?.[`${row},${col}`] ?? null,
+    position: { row: 4, col: 1, sheet: 'Sheet1' },
+  })
+  assert.equal(res.ok, true)
+  assert.equal(res.displayValue, '40')
+})

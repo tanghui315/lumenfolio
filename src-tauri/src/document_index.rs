@@ -570,7 +570,7 @@ pub(crate) fn enqueue_document_reindex(
                 panic_payload_message(panic.as_ref())
             );
             let database = task_app.state::<AppDatabase>();
-            if let Err(mark_err) = mark_text_index_job_failed(&document_id, &database, &error) {
+            if let Err(mark_err) = fail_or_rerun_text_index_job(&document_id, &database, false, &error) {
                 log::warn!("Failed to mark panicked text index job failed: {mark_err}");
             }
             diagnostics::append_index_debug(
@@ -780,12 +780,14 @@ fn run_document_reindex_job(
                 return Ok(result);
             }
             Err(err) => {
-                if rerun < MAX_INDEX_RERUNS
-                    && consume_text_index_needs_rerun(document_id, database)?
-                {
+                if fail_or_rerun_text_index_job(
+                    document_id,
+                    database,
+                    rerun < MAX_INDEX_RERUNS,
+                    &err,
+                )? {
                     continue;
                 }
-                mark_text_index_job_failed(document_id, database, &err)?;
                 return Err(err);
             }
         }
@@ -1252,7 +1254,11 @@ fn run_office_document_reindex_job(
         "Extracting document text",
     );
     let result = crate::office::extract_office_blocks(&path, content_type).and_then(|blocks| {
-        let outcome = upsert_block_document_index(document_id, &blocks, None, database)?;
+        let disk_stats = crate::office_edit::file_metadata_stats(&path)
+            .ok()
+            .map(|(modified, file_size)| (file_size, modified));
+        let outcome =
+            upsert_block_document_index(document_id, &blocks, None, disk_stats, database)?;
         // A deck's pictures carry content its text never states. Registering them
         // as visual assets is enough for the existing vision tools to reach them —
         // and those are already gated on the model's vision capability, so a
@@ -1429,7 +1435,7 @@ fn upsert_text_document_index(
             page: 0,
         })
         .collect();
-    upsert_block_document_index(document_id, &blocks, Some(body_md), database)
+    upsert_block_document_index(document_id, &blocks, Some(body_md), None, database)
 }
 
 /// Write the chunk/block/structure rows for a geometry-free source — shared by
@@ -1446,6 +1452,7 @@ fn upsert_block_document_index(
     document_id: &str,
     blocks: &[crate::office::ExtractedBlock],
     wikilink_source: Option<&str>,
+    disk_stats: Option<(u64, u64)>,
     database: &AppDatabase,
 ) -> Result<DocumentIndexResult, String> {
     let mut conn = database
@@ -1546,15 +1553,30 @@ fn upsert_block_document_index(
 
     // A deck reports its real slide count; unpaginated sources stay at 1.
     let page_count: u32 = pages.len() as u32;
-    let updated = tx
-        .execute(
+    let updated = if let Some((file_size, modified)) = disk_stats {
+        tx.execute(
+            "UPDATE documents
+             SET page_count = ?2, index_status = 'indexed', index_version = ?3,
+                 file_size = ?4, modified = ?5, updated_at = unixepoch()
+             WHERE id = ?1",
+            params![
+                document_id,
+                page_count,
+                CURRENT_INDEX_VERSION,
+                file_size as i64,
+                modified as i64
+            ],
+        )
+    } else {
+        tx.execute(
             "UPDATE documents
              SET page_count = ?2, index_status = 'indexed', index_version = ?3,
                  updated_at = unixepoch()
              WHERE id = ?1",
             params![document_id, page_count, CURRENT_INDEX_VERSION],
         )
-        .map_err(|err| format!("Failed to update note index status: {err}"))?;
+    }
+    .map_err(|err| format!("Failed to update note index status: {err}"))?;
     if updated == 0 {
         return Err("Document is no longer available for index upsert".to_string());
     }
@@ -1783,11 +1805,15 @@ fn finish_or_rerun_text_index_job(
     Ok(false)
 }
 
-/// If a concurrent save queued a rerun while the previous pass failed (e.g. an
-/// atomic swap was transiently mid-flight), consume `needs_rerun` and retry.
-fn consume_text_index_needs_rerun(
+/// Atomically inspect `needs_rerun` on failure: if another save queued a rerun
+/// (and `allow_rerun` is true), clear `needs_rerun` and signal retry; otherwise
+/// mark both the job row `'failed'` and `documents.index_status = 'stale'` in
+/// the same transaction so a concurrent save rerun is never clobbered.
+fn fail_or_rerun_text_index_job(
     document_id: &str,
     database: &AppDatabase,
+    allow_rerun: bool,
+    error: &str,
 ) -> Result<bool, String> {
     let mut conn = database
         .conn
@@ -1795,7 +1821,7 @@ fn consume_text_index_needs_rerun(
         .map_err(|_| "SQLite lock was poisoned".to_string())?;
     let tx = conn
         .transaction()
-        .map_err(|err| format!("Failed to inspect text index rerun on error: {err}"))?;
+        .map_err(|err| format!("Failed to start text index fail/rerun transaction: {err}"))?;
     let needs_rerun = tx
         .query_row(
             "SELECT needs_rerun
@@ -1808,7 +1834,7 @@ fn consume_text_index_needs_rerun(
         .map_err(|err| format!("Failed to inspect text index rerun flag: {err}"))?
         .unwrap_or(0)
         != 0;
-    if needs_rerun {
+    if allow_rerun && needs_rerun {
         tx.execute(
             "UPDATE document_index_jobs
              SET needs_rerun = 0,
@@ -1817,10 +1843,33 @@ fn consume_text_index_needs_rerun(
             params![document_id, TEXT_INDEX_JOB_TYPE],
         )
         .map_err(|err| format!("Failed to clear text index rerun flag: {err}"))?;
+        tx.commit()
+            .map_err(|err| format!("Failed to commit text index rerun check: {err}"))?;
+        return Ok(true);
     }
+    tx.execute(
+        "UPDATE document_index_jobs
+         SET status = 'failed',
+             needs_rerun = 0,
+             error = ?3,
+             updated_at = unixepoch(),
+             finished_at = unixepoch()
+         WHERE document_id = ?1 AND job_type = ?2",
+        params![document_id, TEXT_INDEX_JOB_TYPE, error],
+    )
+    .map_err(|err| format!("Failed to mark text index job failed: {err}"))?;
+    // Also flag the document itself so a failed text/office index surfaces as
+    // failed (stale → red dot) after a restart, instead of silently reverting to
+    // its pre-failure status with the error lost (the load query reads documents,
+    // not the job row).
+    tx.execute(
+        "UPDATE documents SET index_status = 'stale' WHERE id = ?1",
+        params![document_id],
+    )
+    .map_err(|err| format!("Failed to mark document index failed: {err}"))?;
     tx.commit()
-        .map_err(|err| format!("Failed to commit text index rerun check: {err}"))?;
-    Ok(needs_rerun)
+        .map_err(|err| format!("Failed to commit text index failure state: {err}"))?;
+    Ok(false)
 }
 
 fn mark_text_index_job_heartbeat(document_id: &str, database: &AppDatabase) -> Result<(), String> {
@@ -1837,38 +1886,6 @@ fn mark_text_index_job_heartbeat(document_id: &str, database: &AppDatabase) -> R
         params![document_id, TEXT_INDEX_JOB_TYPE],
     )
     .map_err(|err| format!("Failed to update text index heartbeat: {err}"))?;
-    Ok(())
-}
-
-fn mark_text_index_job_failed(
-    document_id: &str,
-    database: &AppDatabase,
-    error: &str,
-) -> Result<(), String> {
-    let conn = database
-        .conn
-        .lock()
-        .map_err(|_| "SQLite lock was poisoned".to_string())?;
-    conn.execute(
-        "UPDATE document_index_jobs
-         SET status = 'failed',
-             needs_rerun = 0,
-             error = ?3,
-             updated_at = unixepoch(),
-             finished_at = unixepoch()
-         WHERE document_id = ?1 AND job_type = ?2",
-        params![document_id, TEXT_INDEX_JOB_TYPE, error],
-    )
-    .map_err(|err| format!("Failed to mark text index job failed: {err}"))?;
-    // Also flag the document itself so a failed text/office index surfaces as
-    // failed (stale → red dot) after a restart, instead of silently reverting to
-    // its pre-failure status with the error lost (the load query reads documents,
-    // not the job row).
-    conn.execute(
-        "UPDATE documents SET index_status = 'stale' WHERE id = ?1",
-        params![document_id],
-    )
-    .map_err(|err| format!("Failed to mark document index failed: {err}"))?;
     Ok(())
 }
 
@@ -2721,5 +2738,100 @@ mod tests {
                 modified: Some(1700000123),
             }
         );
+    }
+
+    #[test]
+    fn fail_or_rerun_and_block_upsert_preserve_atomicity_and_disk_stats() {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!(
+            "lumenfolio-fail-rerun-{}-{suffix}.sqlite",
+            std::process::id()
+        ));
+        let conn = storage::open_database(&db_path).expect("schema");
+        conn.execute(
+            "INSERT INTO workspace_roots
+               (id, path, name, created_at, updated_at, last_opened_at)
+             VALUES ('ws', '/tmp/ws', 'Workspace', 1, 1, 1)",
+            [],
+        )
+        .expect("root");
+        conn.execute(
+            "INSERT INTO documents
+               (id, workspace_root_id, path, title, short_title, file_size, modified,
+                page_count, last_page, content_type, index_status, index_version,
+                created_at, updated_at, last_opened_at)
+             VALUES ('doc-1', 'ws', '/tmp/doc.xlsx', 'Doc', 'Doc', 100, 10,
+                     0, 1, 'xlsx', 'indexing', 0, 1, 1, 1)",
+            [],
+        )
+        .expect("doc");
+        let database = AppDatabase {
+            conn: Mutex::new(conn),
+        };
+
+        assert!(queue_text_index_job("doc-1", &database).expect("queue"));
+        mark_text_index_job_running("doc-1", &database).expect("running");
+        assert!(!queue_text_index_job("doc-1", &database).expect("queue rerun"));
+
+        // First fail check sees needs_rerun == 1 -> clears flag and asks caller to retry.
+        assert!(fail_or_rerun_text_index_job("doc-1", &database, true, "transient").expect("rerun"));
+        // Next fail check sees needs_rerun == 0 -> marks job failed + doc stale atomically.
+        assert!(!fail_or_rerun_text_index_job("doc-1", &database, true, "fatal error").expect("fail"));
+        {
+            let conn = database.conn.lock().expect("lock");
+            let (status, err, doc_status): (String, String, String) = conn
+                .query_row(
+                    "SELECT j.status, j.error, d.index_status
+                     FROM document_index_jobs j JOIN documents d ON d.id = j.document_id
+                     WHERE j.document_id = 'doc-1' AND j.job_type = ?1",
+                    params![TEXT_INDEX_JOB_TYPE],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .expect("failed state");
+            assert_eq!(status, "failed");
+            assert_eq!(err, "fatal error");
+            assert_eq!(doc_status, "stale");
+        }
+
+        // Upserting blocks with disk_stats refreshes file_size & modified on documents.
+        let blocks = vec![crate::office::ExtractedBlock {
+            page: 0,
+            role: "body".to_string(),
+            text: "Updated row".to_string(),
+        }];
+        let res = upsert_block_document_index(
+            "doc-1",
+            &blocks,
+            None,
+            Some((9876, 1700009999)),
+            &database,
+        )
+        .expect("upsert");
+        assert_eq!(res.page_count, 1);
+        let meta = load_document_file_metadata("doc-1", &database);
+        assert_eq!(
+            meta,
+            DocumentFileMetadata {
+                file_size: Some(9876),
+                modified: Some(1700009999),
+            }
+        );
+        let idx_status: String = database
+            .conn
+            .lock()
+            .expect("lock")
+            .query_row(
+                "SELECT index_status FROM documents WHERE id = 'doc-1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("index_status");
+        assert_eq!(idx_status, "indexed");
+
+        drop(database);
+        let _ = std::fs::remove_file(&db_path);
     }
 }

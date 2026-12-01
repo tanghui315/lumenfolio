@@ -157,22 +157,41 @@ impl ServerHandler for LumenfolioMcpServer {
             (output, image_paths)
         };
 
-        let rendered = render_citations(&output.citations);
-        if let Ok(mut sink) = self.citations.lock() {
-            sink.extend(output.citations);
-        }
-        if let Ok(mut sink) = self.candidates.lock() {
-            sink.extend(output.trace_candidates);
-        }
-
-        let mut contents = vec![Content::text(rendered)];
-        for path in image_paths {
-            if let Some(image) = read_image_content(&path) {
-                contents.push(image);
+        if output.tool_call.status != "error" && output.tool_call.error.is_none() {
+            if let Ok(mut sink) = self.citations.lock() {
+                sink.extend(output.citations.clone());
+            }
+            if let Ok(mut sink) = self.candidates.lock() {
+                sink.extend(output.trace_candidates.clone());
             }
         }
-        Ok(CallToolResult::success(contents))
+
+        Ok(mcp_tool_result_from_output(&output, &image_paths))
     }
+}
+
+fn mcp_tool_result_from_output(
+    output: &rag::RagToolExecutionOutput,
+    image_paths: &[String],
+) -> CallToolResult {
+    if output.tool_call.status == "error" || output.tool_call.error.is_some() {
+        let message = output
+            .tool_call
+            .error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Tool call failed.");
+        return CallToolResult::error(vec![Content::text(message.to_string())]);
+    }
+    let rendered = render_citations(&output.citations);
+    let mut contents = vec![Content::text(rendered)];
+    for path in image_paths {
+        if let Some(image) = read_image_content(path) {
+            contents.push(image);
+        }
+    }
+    CallToolResult::success(contents)
 }
 
 /// Tools that surface figures/charts — their citations carry a visual asset id in
@@ -398,5 +417,28 @@ mod tests {
             assert!(names.contains(&"read_sheet"));
             assert!(names.contains(&"read_docx_paragraphs"));
         }
+    }
+
+    #[test]
+    fn mcp_tool_result_surfaces_underlying_tool_error() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE documents (id TEXT PRIMARY KEY, title TEXT, content_type TEXT, path TEXT);",
+        )
+        .unwrap();
+        let output = rag::execute_rag_tool_call_for_capabilities(
+            &conn,
+            "missing-doc",
+            &[],
+            "read_sheet",
+            &serde_json::json!({}),
+            "",
+            RagToolCapabilities::default(),
+        );
+        assert_eq!(output.tool_call.status, "error");
+        let result = mcp_tool_result_from_output(&output, &[]);
+        assert_eq!(result.is_error, Some(true));
+        let rendered = serde_json::to_string(&result.content).unwrap();
+        assert!(rendered.contains("Document not found"), "{rendered}");
     }
 }

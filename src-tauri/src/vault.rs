@@ -75,7 +75,43 @@ pub(crate) fn file_stem_for_title(title: &str, document_id: &str) -> String {
         // has a stable, unique name.
         return document_id.to_string();
     }
-    capped
+    sanitize_windows_reserved_stem(&capped)
+}
+
+fn sanitize_windows_reserved_stem(stem: &str) -> String {
+    let prefix = stem.split('.').next().unwrap_or(stem);
+    let upper = prefix.to_ascii_uppercase();
+    let reserved = matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if reserved {
+        let rest = &stem[prefix.len()..];
+        format!("{prefix}_{rest}")
+    } else {
+        stem.to_string()
+    }
 }
 
 /// Serialize a note. The id lives in YAML front matter so a recovered file maps
@@ -308,5 +344,14 @@ mod tests {
         let (id, body) = parse_note_file("# Just markdown\n");
         assert!(id.is_none());
         assert_eq!(body, "# Just markdown\n");
+    }
+
+    #[test]
+    fn file_stem_for_title_sanitizes_windows_reserved_names() {
+        assert_eq!(file_stem_for_title("con", "id-1"), "con_");
+        assert_eq!(file_stem_for_title("NUL", "id-2"), "NUL_");
+        assert_eq!(file_stem_for_title("LPT1.backup", "id-3"), "LPT1_.backup");
+        assert_eq!(file_stem_for_title("com9", "id-4"), "com9_");
+        assert_eq!(file_stem_for_title("Normal Title", "id-5"), "Normal Title");
     }
 }

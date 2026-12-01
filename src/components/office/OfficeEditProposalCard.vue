@@ -148,7 +148,7 @@ function triggerGenerate(saveAs) {
         <span class="office-proposal-badge">{{ formatBadge }}</span>
         <span class="office-proposal-title">{{ cardTitle }}</span>
         <button
-          v-if="proposal.documentId && proposal.documentTitle"
+          v-if="proposal.kind !== 'deliverable' && proposal.documentId && proposal.documentTitle"
           type="button"
           class="office-proposal-doc-link"
           @click="emit('open-doc', proposal.documentId)"

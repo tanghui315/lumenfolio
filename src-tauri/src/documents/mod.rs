@@ -54,24 +54,7 @@ pub(crate) fn remove_registry_paths(
     Ok(())
 }
 
-pub(crate) fn load_documents_for_root(
-    database: &State<'_, AppDatabase>,
-    workspace_root_id: &str,
-) -> Result<Vec<PdfDocument>, String> {
-    let conn = database
-        .conn
-        .lock()
-        .map_err(|_| "SQLite lock was poisoned".to_string())?;
-    load_documents_for_root_conn(&conn, workspace_root_id)
-}
-
-pub(crate) fn load_documents_for_root_conn(
-    conn: &Connection,
-    workspace_root_id: &str,
-) -> Result<Vec<PdfDocument>, String> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT documents.id, documents.workspace_root_id, documents.title,
+const DOCUMENT_SELECT_SQL: &str = "SELECT documents.id, documents.workspace_root_id, documents.title,
                     documents.short_title, documents.path, documents.file_size,
                     documents.modified, documents.page_count, documents.last_page,
                     documents.index_version,
@@ -92,39 +75,80 @@ pub(crate) fn load_documents_for_root_conn(
                     documents.content_type,
                     documents.collection_id,
                     documents.position
-	             FROM documents
-	             LEFT JOIN document_index_jobs vij
-	               ON vij.document_id = documents.id
-	              AND vij.job_type = 'visual_tsr'
-	             WHERE documents.workspace_root_id = ?1
-	             ORDER BY documents.position ASC, lower(documents.short_title) ASC",
-        )
+             FROM documents
+             LEFT JOIN document_index_jobs vij
+               ON vij.document_id = documents.id
+              AND vij.job_type = 'visual_tsr'";
+
+fn row_to_pdf_document(row: &rusqlite::Row<'_>) -> rusqlite::Result<PdfDocument> {
+    Ok(PdfDocument {
+        id: row.get(0)?,
+        workspace_root_id: row.get(1)?,
+        title: row.get(2)?,
+        short_title: row.get(3)?,
+        path: row.get(4)?,
+        size: row.get(5)?,
+        modified: row.get(6)?,
+        page_count: row.get(7)?,
+        current_page: row.get(8)?,
+        index_version: row.get(9)?,
+        current_index_version: CURRENT_INDEX_VERSION,
+        index_status: row.get(10)?,
+        tree_ready: row.get::<_, i64>(11)? != 0,
+        visual_index_status: row.get(12)?,
+        visual_index_version: row.get(13)?,
+        visual_index_error: row.get(14)?,
+        content_type: row.get(15)?,
+        collection_id: row.get(16)?,
+        position: row.get(17)?,
+    })
+}
+
+pub(crate) fn load_document_by_id(
+    database: &State<'_, AppDatabase>,
+    document_id: &str,
+) -> Result<Option<PdfDocument>, String> {
+    let conn = database
+        .conn
+        .lock()
+        .map_err(|_| "SQLite lock was poisoned".to_string())?;
+    load_document_by_id_conn(&conn, document_id)
+}
+
+pub(crate) fn load_document_by_id_conn(
+    conn: &Connection,
+    document_id: &str,
+) -> Result<Option<PdfDocument>, String> {
+    let sql = format!("{DOCUMENT_SELECT_SQL}\n WHERE documents.id = ?1\n LIMIT 1");
+    conn.query_row(&sql, params![document_id, CURRENT_INDEX_VERSION], row_to_pdf_document)
+        .optional()
+        .map_err(|err| format!("Failed to load document {document_id}: {err}"))
+}
+
+pub(crate) fn load_documents_for_root(
+    database: &State<'_, AppDatabase>,
+    workspace_root_id: &str,
+) -> Result<Vec<PdfDocument>, String> {
+    let conn = database
+        .conn
+        .lock()
+        .map_err(|_| "SQLite lock was poisoned".to_string())?;
+    load_documents_for_root_conn(&conn, workspace_root_id)
+}
+
+pub(crate) fn load_documents_for_root_conn(
+    conn: &Connection,
+    workspace_root_id: &str,
+) -> Result<Vec<PdfDocument>, String> {
+    let sql = format!(
+        "{DOCUMENT_SELECT_SQL}\n WHERE documents.workspace_root_id = ?1\n ORDER BY documents.position ASC, lower(documents.short_title) ASC"
+    );
+    let mut stmt = conn
+        .prepare(&sql)
         .map_err(|err| format!("Failed to load documents: {err}"))?;
 
     let documents = stmt
-        .query_map(params![workspace_root_id, CURRENT_INDEX_VERSION], |row| {
-            Ok(PdfDocument {
-                id: row.get(0)?,
-                workspace_root_id: row.get(1)?,
-                title: row.get(2)?,
-                short_title: row.get(3)?,
-                path: row.get(4)?,
-                size: row.get(5)?,
-                modified: row.get(6)?,
-                page_count: row.get(7)?,
-                current_page: row.get(8)?,
-                index_version: row.get(9)?,
-                current_index_version: CURRENT_INDEX_VERSION,
-                index_status: row.get(10)?,
-                tree_ready: row.get::<_, i64>(11)? != 0,
-                visual_index_status: row.get(12)?,
-                visual_index_version: row.get(13)?,
-                visual_index_error: row.get(14)?,
-                content_type: row.get(15)?,
-                collection_id: row.get(16)?,
-                position: row.get(17)?,
-            })
-        })
+        .query_map(params![workspace_root_id, CURRENT_INDEX_VERSION], row_to_pdf_document)
         .map_err(|err| format!("Failed to load documents: {err}"))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| format!("Failed to load documents: {err}"))?;
@@ -145,6 +169,14 @@ pub(crate) fn persist_workspace_scan(
     let tx = conn
         .transaction()
         .map_err(|err| format!("Failed to start workspace transaction: {err}"))?;
+    let root_name = if workspace_root_id == KNOWLEDGE_ROOT_ID {
+        KNOWLEDGE_ROOT_NAME
+    } else {
+        root_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("Workspace")
+    };
     tx.execute(
         "INSERT INTO workspace_roots (id, path, name, created_at, updated_at, last_opened_at)
          VALUES (?1, ?2, ?3, unixepoch(), unixepoch(), unixepoch())
@@ -153,14 +185,7 @@ pub(crate) fn persist_workspace_scan(
            name = excluded.name,
            updated_at = unixepoch(),
            last_opened_at = unixepoch()",
-        params![
-            workspace_root_id,
-            root_path.to_string_lossy(),
-            root_path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("Workspace")
-        ],
+        params![workspace_root_id, root_path.to_string_lossy(), root_name],
     )
     .map_err(|err| format!("Failed to save workspace root: {err}"))?;
 
@@ -510,6 +535,14 @@ pub(crate) fn additive_upsert_documents(
     let tx = conn
         .transaction()
         .map_err(|err| format!("Failed to start workspace transaction: {err}"))?;
+    let root_name = if workspace_root_id == KNOWLEDGE_ROOT_ID {
+        KNOWLEDGE_ROOT_NAME
+    } else {
+        root_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("Workspace")
+    };
     tx.execute(
         "INSERT INTO workspace_roots (id, path, name, created_at, updated_at, last_opened_at)
          VALUES (?1, ?2, ?3, unixepoch(), unixepoch(), unixepoch())
@@ -518,14 +551,7 @@ pub(crate) fn additive_upsert_documents(
            name = excluded.name,
            updated_at = unixepoch(),
            last_opened_at = unixepoch()",
-        params![
-            workspace_root_id,
-            root_path.to_string_lossy(),
-            root_path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("Workspace")
-        ],
+        params![workspace_root_id, root_path.to_string_lossy(), root_name],
     )
     .map_err(|err| format!("Failed to save workspace root: {err}"))?;
 

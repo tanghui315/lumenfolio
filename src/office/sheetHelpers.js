@@ -318,12 +318,17 @@ export function formatSelectionAsMarkdown({
   startCol,
   endRow,
   endCol,
+  rowIndices = null,
   getCellDisplay,
 }) {
-  const r1 = Math.max(1, Math.min(startRow, endRow))
-  const r2 = Math.max(1, Math.max(startRow, endRow))
   const c1 = Math.max(1, Math.min(startCol, endCol))
   const c2 = Math.max(1, Math.max(startCol, endCol))
+  const explicitRows = Array.isArray(rowIndices) && rowIndices.length > 0
+    ? rowIndices.filter((r) => Number.isInteger(r) && r >= 1)
+    : null
+  const r1 = explicitRows ? Math.min(...explicitRows) : Math.max(1, Math.min(startRow, endRow))
+  const r2 = explicitRows ? Math.max(...explicitRows) : Math.max(1, Math.max(startRow, endRow))
+  const rowsToEmit = explicitRows || Array.from({ length: r2 - r1 + 1 }, (_, i) => r1 + i)
 
   const colHeaders = []
   for (let c = c1; c <= c2; c += 1) {
@@ -335,7 +340,7 @@ export function formatSelectionAsMarkdown({
     `|---|${colHeaders.map(() => '---').join('|')}|`,
   ]
 
-  for (let r = r1; r <= r2; r += 1) {
+  for (const r of rowsToEmit) {
     const rowCells = []
     for (let c = c1; c <= c2; c += 1) {
       const raw = typeof getCellDisplay === 'function' ? getCellDisplay(r, c) : ''

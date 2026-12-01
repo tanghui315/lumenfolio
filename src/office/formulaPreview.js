@@ -162,7 +162,9 @@ export async function createFormulaEvaluator(options = {}) {
     if (typeof entry === 'object' && !(entry instanceof FormulaError)) {
       const formula = typeof entry.formula === 'string' && entry.formula.trim()
         ? entry.formula
-        : (typeof entry.rawValue === 'string' && isFormulaInput(entry.rawValue) ? entry.rawValue : '')
+        : (typeof entry.rawValue === 'string' && isFormulaInput(entry.rawValue)
+          ? entry.rawValue
+          : (typeof entry.value === 'string' && isFormulaInput(entry.value) ? entry.value : ''))
       if (formula) {
         const nextVisiting = new Set(visiting)
         nextVisiting.add(key)
