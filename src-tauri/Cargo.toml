@@ -51,6 +51,9 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # docx/pptx are ZIP+XML; only the deflate codec is needed (skip bzip2/zstd/lzma/aes).
 zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
 quick-xml = "0.40.1"
+umya-spreadsheet = "3.1"
+notify = "8.2"
+docx-rs = "0.4"
 
 [dev-dependencies]
 tauri = { version = "2.10.3", features = ["macos-private-api", "test"] }
