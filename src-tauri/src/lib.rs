@@ -18,6 +18,7 @@ mod diagnostics;
 mod document_index;
 mod document_translation;
 mod documents;
+pub(crate) mod file_watch;
 mod indexing;
 mod knowledge_api;
 mod llm;
@@ -25,6 +26,8 @@ mod local_agent;
 mod model_catalog;
 mod net;
 mod office;
+pub(crate) mod office_edit;
+pub(crate) mod office_export;
 mod pdf2zh_sidecar;
 mod pdf_annotation;
 mod pdf_index;
@@ -236,6 +239,10 @@ struct DocumentIndexEventOutput {
     visual_index_status: String,
     visual_index_version: i64,
     visual_index_error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    modified: Option<u64>,
     error: String,
 }
 
@@ -1944,6 +1951,7 @@ fn load_note_links(
 #[tauri::command]
 fn remove_workspace_root(
     root_id: String,
+    app: tauri::AppHandle,
     registry: State<'_, PdfRegistry>,
     database: State<'_, AppDatabase>,
 ) -> Result<(), String> {
@@ -1974,7 +1982,12 @@ fn remove_workspace_root(
 
     tx.commit()
         .map_err(|err| format!("Failed to commit workspace removal: {err}"))?;
+    drop(conn);
     documents::remove_registry_paths(&registry, &root_documents)?;
+    for doc in &root_documents {
+        file_watch::unwatch_document_by_id(&app, &doc.id);
+        office_edit::purge_office_backups(&app, &doc.id);
+    }
     Ok(())
 }
 
@@ -1986,6 +1999,7 @@ fn remove_workspace_root(
 #[tauri::command]
 fn delete_document(
     document_id: String,
+    app: tauri::AppHandle,
     registry: State<'_, PdfRegistry>,
     database: State<'_, AppDatabase>,
     agent_sessions: State<'_, AgentSessionState>,
@@ -2049,6 +2063,8 @@ fn delete_document(
     }
     // Invalidate any cached working memory for this document's default session.
     agent_sessions.clear_session(&migrated_session_id(&document_id));
+    file_watch::unwatch_document_by_id(&app, &document_id);
+    office_edit::purge_office_backups(&app, &document_id);
     Ok(())
 }
 
@@ -2067,6 +2083,7 @@ fn delete_document(
 /// Returns the ids that were removed so the caller can update its view.
 #[tauri::command]
 fn clear_unfiled_documents(
+    app: tauri::AppHandle,
     registry: State<'_, PdfRegistry>,
     database: State<'_, AppDatabase>,
     agent_sessions: State<'_, AgentSessionState>,
@@ -2120,6 +2137,8 @@ fn clear_unfiled_documents(
     }
     for id in &ids {
         agent_sessions.clear_session(&migrated_session_id(id));
+        file_watch::unwatch_document_by_id(&app, id);
+        office_edit::purge_office_backups(&app, id);
     }
     Ok(ids)
 }
@@ -2455,12 +2474,25 @@ fn clear_chat_turns(
             .filter(|value| !value.is_empty())
         {
             conn.execute(
+                "DELETE FROM office_proposal_states
+                 WHERE turn_id = ?1
+                   AND EXISTS(SELECT 1 FROM chat_turns WHERE id = ?1 AND session_id = ?2)",
+                params![turn_id, session_id],
+            )
+            .map_err(|err| format!("Failed to clear proposal states: {err}"))?;
+            conn.execute(
                 "DELETE FROM chat_turns WHERE session_id = ?1 AND id = ?2",
                 params![session_id, turn_id],
             )
             .map_err(|err| format!("Failed to clear chat history: {err}"))?;
         }
     } else {
+        conn.execute(
+            "DELETE FROM office_proposal_states
+             WHERE turn_id IN (SELECT id FROM chat_turns WHERE session_id = ?1)",
+            params![session_id],
+        )
+        .map_err(|err| format!("Failed to clear proposal states: {err}"))?;
         conn.execute(
             "DELETE FROM chat_turns WHERE session_id = ?1",
             params![session_id],
@@ -2883,6 +2915,12 @@ fn delete_chat_session(
     // ON DELETE SET NULL), so deleting a session never cascades to its turns —
     // remove this session's turns explicitly before dropping the session row.
     conn.execute(
+        "DELETE FROM office_proposal_states
+         WHERE turn_id IN (SELECT id FROM chat_turns WHERE session_id = ?1)",
+        params![session_id],
+    )
+    .map_err(|err| format!("Failed to delete chat session proposal states: {err}"))?;
+    conn.execute(
         "DELETE FROM chat_turns WHERE session_id = ?1",
         params![session_id],
     )
@@ -3130,7 +3168,7 @@ fn question_targets_non_focus_document(
     let normalized = question.to_lowercase();
     let Ok(mut stmt) = conn.prepare(
         "SELECT id, COALESCE(NULLIF(short_title, ''), title), path
-         FROM documents WHERE index_status = 'indexed'",
+         FROM documents WHERE index_status IN ('indexed', 'stale', 'indexing')",
     ) else {
         return false;
     };
@@ -3582,17 +3620,62 @@ async fn run_ask_document(
         )
         .unwrap_or_else(|err| {
             log::warn!("Failed to build workspace manifest: {err}");
+            let mut fallback_ids = reference_document_ids.clone();
+            if !document_id.is_empty() && !fallback_ids.iter().any(|id| id == document_id) {
+                fallback_ids.insert(0, document_id.to_string());
+            }
             runtime::rag::WorkspaceManifest {
                 entries: Vec::new(),
-                document_ids: Vec::new(),
+                document_ids: fallback_ids.clone(),
                 total_indexed: 0,
-                all_document_ids: Vec::new(),
+                all_document_ids: fallback_ids,
             }
         })
     };
     let workspace_manifest_text = workspace_manifest.to_prompt_block();
-    let visible_document_id_refs: Vec<&str> = workspace_manifest
-        .document_ids
+    // Retain existing `'pending'` focus / @-referenced documents in the dispatch
+    // allowlist (for example newly created deliverables or just-imported Office files
+    // whose background index has not finished yet) while still excluding nonexistent ids.
+    let existing_pending_selected: Vec<String> = {
+        let conn = database
+            .conn
+            .lock()
+            .map_err(|_| "SQLite lock was poisoned".to_string())?;
+        let mut extras = Vec::new();
+        for cand in std::iter::once(document_id)
+            .filter(|id| !id.is_empty())
+            .chain(reference_document_ids.iter().map(String::as_str))
+        {
+            if workspace_manifest.document_ids.iter().any(|id| id == cand)
+                && workspace_manifest.all_document_ids.iter().any(|id| id == cand)
+            {
+                continue;
+            }
+            if extras.iter().any(|id| id == cand) {
+                continue;
+            }
+            let exists: bool = conn
+                .query_row(
+                    "SELECT 1 FROM documents WHERE id = ?1 LIMIT 1",
+                    params![cand],
+                    |_| Ok(true),
+                )
+                .optional()
+                .map_err(|err| format!("Failed to check selected document existence: {err}"))?
+                .unwrap_or(false);
+            if exists {
+                extras.push(cand.to_string());
+            }
+        }
+        extras
+    };
+    let mut visible_document_ids = workspace_manifest.document_ids.clone();
+    for id in &existing_pending_selected {
+        if !visible_document_ids.contains(id) {
+            visible_document_ids.push(id.clone());
+        }
+    }
+    let visible_document_id_refs: Vec<&str> = visible_document_ids
         .iter()
         .map(String::as_str)
         .collect();
@@ -3606,15 +3689,20 @@ async fn run_ask_document(
     } else {
         workspace_manifest_text.clone()
     };
-    let unified_visible_document_id_refs: Vec<&str> = if library_is_large {
-        workspace_manifest
-            .all_document_ids
-            .iter()
-            .map(String::as_str)
-            .collect()
+    let mut unified_visible_document_ids = if library_is_large {
+        workspace_manifest.all_document_ids.clone()
     } else {
-        visible_document_id_refs.clone()
+        visible_document_ids.clone()
     };
+    for id in &existing_pending_selected {
+        if !unified_visible_document_ids.contains(id) {
+            unified_visible_document_ids.push(id.clone());
+        }
+    }
+    let unified_visible_document_id_refs: Vec<&str> = unified_visible_document_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
 
     let selected_provider_id = input.model_provider_id.as_deref().unwrap_or("").trim();
     let provider_result = providers::resolve_chat_provider(
@@ -6364,6 +6452,336 @@ mod tests {
             ledger: runtime::agent::RetrievalLedger::new(),
         }
     }
+
+    #[test]
+    fn document_index_event_output_serializes_optional_file_metadata() {
+        let with_meta = DocumentIndexEventOutput {
+            document_id: "doc-1".to_string(),
+            status: "indexed".to_string(),
+            progress_percent: 100,
+            stage: "complete".to_string(),
+            stage_label: "Complete".to_string(),
+            page_count: 3,
+            index_version: CURRENT_INDEX_VERSION,
+            tree_ready: true,
+            visual_index_status: "pending".to_string(),
+            visual_index_version: 0,
+            visual_index_error: String::new(),
+            file_size: Some(4096),
+            modified: Some(1_700_000_000),
+            error: String::new(),
+        };
+        let json_with = serde_json::to_value(&with_meta).expect("serialize with meta");
+        assert_eq!(json_with["fileSize"], 4096);
+        assert_eq!(json_with["modified"], 1_700_000_000);
+
+        let without_meta = DocumentIndexEventOutput {
+            file_size: None,
+            modified: None,
+            ..with_meta
+        };
+        let json_without = serde_json::to_value(&without_meta).expect("serialize without meta");
+        assert!(json_without.get("fileSize").is_none());
+        assert!(json_without.get("modified").is_none());
+    }
+
+    #[test]
+    fn question_targets_non_focus_document_includes_stale_and_indexing_docs() {
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        conn.execute_batch(
+            "CREATE TABLE documents (
+                id TEXT PRIMARY KEY,
+                short_title TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                path TEXT NOT NULL DEFAULT '',
+                index_status TEXT NOT NULL DEFAULT 'pending'
+            );",
+        )
+        .expect("schema");
+        conn.execute_batch(
+            "INSERT INTO documents (id, short_title, title, path, index_status) VALUES
+               ('focus', 'Focus Paper', 'Focus Paper', '/tmp/focus.pdf', 'indexed'),
+               ('stale-xlsx', 'Budget 2026', 'Budget 2026', '/tmp/budget_2026.xlsx', 'stale'),
+               ('indexing-docx', 'Summary Memo', 'Summary Memo', '/tmp/summary_memo.docx', 'indexing'),
+               ('pending-pdf', 'Draft Paper', 'Draft Paper', '/tmp/draft_paper.pdf', 'pending');",
+        )
+        .expect("seed");
+
+        assert!(question_targets_non_focus_document(
+            &conn,
+            "Check budget_2026 numbers",
+            "focus"
+        ));
+        assert!(question_targets_non_focus_document(
+            &conn,
+            "Look at summary_memo",
+            "focus"
+        ));
+        assert!(!question_targets_non_focus_document(
+            &conn,
+            "Look at draft_paper",
+            "focus"
+        ));
+    }
+
+    #[test]
+    fn lib_office_tool_adapter_bridges_rag_tools_to_office_edit() {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "lumenfolio-lib-adapter-test-{}-{suffix}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&temp_dir).expect("temp dir");
+
+        let xlsx_path = temp_dir.join("sheet.xlsx");
+        let xlsx_bytes = office_export::build_xlsx_deliverable_bytes(&office_export::XlsxDeliverableSpec {
+            sheets: vec![office_export::XlsxDeliverableSheet {
+                name: "Summary".to_string(),
+                columns: vec!["Metric".to_string(), "Value".to_string()],
+                rows: vec![vec![
+                    serde_json::json!("Revenue"),
+                    serde_json::json!(100),
+                ]],
+            }],
+            sources: Vec::new(),
+        })
+        .expect("build xlsx");
+        fs::write(&xlsx_path, xlsx_bytes).expect("write xlsx");
+
+        let docx_path = temp_dir.join("memo.docx");
+        let docx_bytes = office_export::build_docx_deliverable_bytes(
+            "Quarterly Memo",
+            &office_export::DocxDeliverableSpec {
+                title: Some("Quarterly Memo".to_string()),
+                subtitle: None,
+                sections: vec![office_export::DocxDeliverableSection {
+                    heading: Some("Overview".to_string()),
+                    level: Some(1),
+                    paragraphs: vec!["Baseline revenue grew steadily.".to_string()],
+                    bullets: Vec::new(),
+                    table: None,
+                    quote: None,
+                }],
+                references: Vec::new(),
+            },
+        )
+        .expect("build docx");
+        fs::write(&docx_path, docx_bytes).expect("write docx");
+
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        conn.execute_batch(
+            "CREATE TABLE documents (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                content_type TEXT NOT NULL,
+                path TEXT NOT NULL,
+                index_status TEXT NOT NULL DEFAULT 'indexed'
+            );",
+        )
+        .expect("schema");
+        conn.execute(
+            "INSERT INTO documents (id, title, content_type, path, index_status) VALUES (?1, ?2, ?3, ?4, 'indexed')",
+            params!["doc-xlsx", "Sheet", "xlsx", xlsx_path.to_string_lossy().to_string()],
+        )
+        .expect("insert xlsx");
+        conn.execute(
+            "INSERT INTO documents (id, title, content_type, path, index_status) VALUES (?1, ?2, ?3, ?4, 'indexed')",
+            params!["doc-docx", "Memo", "docx", docx_path.to_string_lossy().to_string()],
+        )
+        .expect("insert docx");
+
+        let caps = runtime::rag::RagToolCapabilities {
+            proposals_enabled: true,
+            ..Default::default()
+        };
+        let adapter = LibOfficeToolAdapter;
+
+        let sheet_out = runtime::rag::execute_rag_tool_call_with_adapter(
+            &conn,
+            "doc-xlsx",
+            &["doc-xlsx"],
+            "propose_sheet_edit",
+            &serde_json::json!({
+                "summary": "Update revenue",
+                "ops": [{
+                    "op": "set_cell",
+                    "sheet": "Summary",
+                    "cell": "B2",
+                    "value": "250"
+                }]
+            }),
+            "update revenue",
+            caps,
+            Some(&adapter),
+        );
+        assert_eq!(sheet_out.tool_call.status, "ok");
+        assert_eq!(sheet_out.tool_call.input["resolvedOps"][0]["beforeValue"], "100");
+        assert_eq!(sheet_out.tool_call.input["resolvedOps"][0]["afterValue"], "250");
+
+        let read_docx_out = runtime::rag::execute_rag_tool_call_with_adapter(
+            &conn,
+            "doc-docx",
+            &["doc-docx"],
+            "read_docx_paragraphs",
+            &serde_json::json!({}),
+            "read memo",
+            caps,
+            Some(&adapter),
+        );
+        assert_eq!(read_docx_out.tool_call.status, "ok");
+        assert!(read_docx_out
+            .citations
+            .iter()
+            .any(|c| c.quote.contains("Baseline revenue grew steadily.")));
+
+        let paragraphs = <LibOfficeToolAdapter as runtime::rag::OfficeToolAdapter>::read_docx_paragraphs(
+            &adapter,
+            &docx_path,
+        )
+        .expect("read paragraphs");
+        let target_para = paragraphs
+            .iter()
+            .find(|p| p.text.contains("Baseline revenue grew steadily."))
+            .expect("target paragraph");
+
+        let docx_out = runtime::rag::execute_rag_tool_call_with_adapter(
+            &conn,
+            "doc-docx",
+            &["doc-docx"],
+            "propose_docx_edit",
+            &serde_json::json!({
+                "summary": "Update sentence",
+                "patches": [{
+                    "paragraphIndex": target_para.index,
+                    "oldText": "Baseline revenue grew steadily.",
+                    "newText": "Baseline revenue grew by 25%."
+                }]
+            }),
+            "update memo",
+            caps,
+            Some(&adapter),
+        );
+        assert_eq!(docx_out.tool_call.status, "ok");
+        assert_eq!(
+            docx_out.tool_call.input["patches"][0]["afterText"],
+            "Baseline revenue grew by 25%."
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+}
+
+#[tauri::command]
+fn load_office_proposal_states(
+    turn_ids: Vec<String>,
+    database: State<'_, AppDatabase>,
+) -> Result<Vec<storage::OfficeProposalStateRecord>, String> {
+    let conn = database
+        .conn
+        .lock()
+        .map_err(|_| "SQLite lock was poisoned".to_string())?;
+    storage::load_office_proposal_states(&conn, &turn_ids)
+}
+
+#[tauri::command]
+fn upsert_office_proposal_state(
+    input: storage::UpsertOfficeProposalStateInput,
+    database: State<'_, AppDatabase>,
+) -> Result<storage::OfficeProposalStateRecord, String> {
+    let conn = database
+        .conn
+        .lock()
+        .map_err(|_| "SQLite lock was poisoned".to_string())?;
+    storage::upsert_office_proposal_state(&conn, &input)
+}
+
+struct LibOfficeToolAdapter;
+
+impl runtime::rag::OfficeToolAdapter for LibOfficeToolAdapter {
+    fn read_docx_paragraphs(
+        &self,
+        path: &Path,
+    ) -> Result<Vec<runtime::rag::DocxParagraphItem>, String> {
+        let items = office_edit::extract_docx_paragraphs_for_edit(path)?;
+        Ok(items
+            .into_iter()
+            .map(|item| runtime::rag::DocxParagraphItem {
+                index: item.index,
+                role: item.role,
+                text: item.text,
+                editable: item.editable,
+                reason: item.reason,
+            })
+            .collect())
+    }
+
+    fn preview_xlsx_patches(
+        &self,
+        path: &Path,
+        ops: &[serde_json::Value],
+    ) -> Result<runtime::rag::XlsxPatchPreviewResult, String> {
+        let preview = office_edit::preview_xlsx_patches_from_json_at_path(path, ops)?;
+        Ok(runtime::rag::XlsxPatchPreviewResult {
+            expected_modified: preview.expected_modified,
+            resolved_ops: preview
+                .resolved_ops
+                .into_iter()
+                .map(|op| runtime::rag::ResolvedSheetPatchOp {
+                    op: op.op,
+                    sheet: op.sheet,
+                    cell: op.cell,
+                    value: op.value,
+                    cached_value: op.cached_value,
+                    name: op.name,
+                    from: op.from,
+                    to: op.to,
+                    before_row: op.before_row,
+                    count: op.count,
+                    before_value: op.before_value,
+                    after_value: op.after_value,
+                    summary: if op.summary.is_empty() {
+                        None
+                    } else {
+                        Some(op.summary)
+                    },
+                })
+                .collect(),
+        })
+    }
+
+    fn validate_docx_patches(
+        &self,
+        path: &Path,
+        patches: &[runtime::rag::DocxPatchRequest],
+    ) -> Result<runtime::rag::DocxPatchValidationResult, String> {
+        let mapped: Vec<office_edit::DocxPatchRequest> = patches
+            .iter()
+            .map(|patch| office_edit::DocxPatchRequest {
+                paragraph_index: Some(patch.paragraph_index),
+                old_text: patch.old_text.clone(),
+                new_text: patch.new_text.clone(),
+            })
+            .collect();
+        let validated = office_edit::validate_docx_patches_at_path(path, &mapped)?;
+        Ok(runtime::rag::DocxPatchValidationResult {
+            expected_modified: validated.expected_modified,
+            patches: validated
+                .patches
+                .into_iter()
+                .map(|patch| runtime::rag::ValidatedDocxPatch {
+                    paragraph_index: patch.paragraph_index,
+                    role: patch.role,
+                    old_text: patch.old_text,
+                    new_text: patch.new_text,
+                    before_text: patch.before_text,
+                    after_text: patch.after_text,
+                })
+                .collect(),
+        })
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -6374,6 +6792,7 @@ pub fn run() {
         .manage(pdf2zh_sidecar::Pdf2zhSidecarState::default())
         .manage(AgentSessionState::default())
         .manage(AskCancellations::default())
+        .manage(file_watch::OfficeWatchState::default())
         .invoke_handler(tauri::generate_handler![
             choose_workspace,
             choose_pdf_files,
@@ -6449,6 +6868,8 @@ pub fn run() {
             document_translation::cancel_translation_job,
             load_chat_turns,
             clear_chat_turns,
+            load_office_proposal_states,
+            upsert_office_proposal_state,
             list_chat_sessions,
             create_chat_session,
             rename_chat_session,
@@ -6477,9 +6898,35 @@ pub fn run() {
             fetch_provider_models,
             test_model_provider,
             test_translation_provider,
-            update_document_reading_state
+            update_document_reading_state,
+            file_watch::set_watched_document,
+            file_watch::unwatch_open_document,
+            office_edit::open_document_in_default_app,
+            office_edit::read_xlsx_sheet_window,
+            office_edit::preview_xlsx_patches,
+            office_edit::apply_xlsx_patches,
+            office_edit::apply_docx_patches,
+            office_edit::list_office_backups,
+            office_edit::restore_office_backup,
+            office_export::get_deliverables_dir,
+            office_export::set_deliverables_dir,
+            office_export::choose_deliverables_dir,
+            office_export::pick_deliverables_save_path,
+            office_export::create_xlsx_deliverable,
+            office_export::create_docx_deliverable,
+            office_export::save_generated_office_file,
+            office_export::export_note_to_docx
         ])
         .setup(|app| {
+            // Register the OfficeToolAdapter bridge once on startup so agent RAG
+            // tools (`read_docx_paragraphs`, `propose_sheet_edit`, `propose_docx_edit`)
+            // invoke the real `office_edit` engine.
+            if let Err(err) =
+                runtime::rag::register_office_tool_adapter(Box::new(LibOfficeToolAdapter))
+            {
+                log::warn!("Office tool adapter registration skipped: {err}");
+            }
+
             // Tell the model loader where the bundled `.models/` lives. In a
             // packaged app the resources sit under the Tauri resource dir; a
             // `../.models/...` bundle entry is flattened to `<resource>/_up_/.models`.

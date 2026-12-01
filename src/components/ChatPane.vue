@@ -1,6 +1,8 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import MarkdownText from './MarkdownText.vue'
+import OfficeEditProposalCard from './office/OfficeEditProposalCard.vue'
+import { extractOfficeProposals } from '../office/proposalParser'
 import { startWindowDrag } from '../windowDrag'
 import { testAttrs } from '../testAttrs'
 import { docDrag, registerDocDropZone } from '../docDrag'
@@ -134,6 +136,24 @@ const props = defineProps({
     type: Boolean,
     default: false,
   },
+  // Library collections (for OfficeEditProposalCard deliverable collection target).
+  collections: {
+    type: Array,
+    default: () => [],
+  },
+  // Persisted office proposal states keyed by `${turnId}:${eventIndex}`.
+  officeProposalStates: {
+    type: Object,
+    default: () => ({}),
+  },
+  officeProposalBusyKeys: {
+    type: Object,
+    default: () => ({}),
+  },
+  officeProposalErrors: {
+    type: Object,
+    default: () => ({}),
+  },
 })
 
 const emit = defineEmits([
@@ -163,6 +183,11 @@ const emit = defineEmits([
   'open-graph',
   // An agent-proposed note rewrite the user accepted.
   'apply-note-edit',
+  // Office edit & deliverable proposals handled by OfficeEditProposalCard.
+  'apply-office-proposal',
+  'undo-office-proposal',
+  'generate-office-deliverable',
+  'save-office-deliverable-as',
 ])
 
 // The agent proposes note rewrites via the propose_note_edit tool rather than
@@ -237,6 +262,22 @@ function applyNoteEdit(proposal) {
       if (!applied) forgetAppliedEdit(proposal.key)
     },
   })
+}
+
+function messageTurnId(message) {
+  return String(message?.turnId || message?.activityEventId || '').trim()
+}
+
+function officeProposals(message) {
+  return extractOfficeProposals(message)
+}
+
+function officeProposalStateKey(message, proposal) {
+  const turnId = String(proposal?.turnId || messageTurnId(message) || '').trim()
+  if (turnId && Number.isInteger(proposal?.eventIndex)) {
+    return `${turnId}:${proposal.eventIndex}`
+  }
+  return String(proposal?.key || '')
 }
 
 // Post-answer recommendations (related papers / prior knowledge) attach to the
@@ -357,16 +398,26 @@ const capabilityTitle = computed(() => {
   if (props.currentModel?.capabilities?.includes('tool_use')) labels.push(props.ui.capabilityToolUse)
   return `${props.ui.capabilities}: ${labels.join(' + ')}`
 })
-const pendingSelectionSource = computed(() => (
-  props.pendingSelection?.sourceType === 'paragraph'
-    ? props.ui.paragraph
-    : props.ui.selectedText
-))
+const pendingSelectionSource = computed(() => {
+  const sourceType = props.pendingSelection?.sourceType
+  if (sourceType === 'paragraph') return props.ui.paragraph
+  if (sourceType === 'sheet-range' || sourceType === 'sheet_range') {
+    return props.ui.officeSelectedRange || props.ui.selectedText
+  }
+  return props.ui.selectedText
+})
 const pendingSelectionLabel = computed(() => {
-  const page = props.pendingSelection?.page || ''
-  return props.locale === 'zh'
-    ? `第${page}${props.ui.page} · ${pendingSelectionSource.value}`
-    : `${props.ui.page} ${page} · ${pendingSelectionSource.value}`
+  const locationLabel = String(props.pendingSelection?.locationLabel || '').trim()
+  if (locationLabel) {
+    return `${locationLabel} · ${pendingSelectionSource.value}`
+  }
+  const pageNum = Number(props.pendingSelection?.page || 0)
+  if (pageNum > 0) {
+    return props.locale === 'zh'
+      ? `第${pageNum}${props.ui.page} · ${pendingSelectionSource.value}`
+      : `${props.ui.page} ${pageNum} · ${pendingSelectionSource.value}`
+  }
+  return pendingSelectionSource.value
 })
 const pendingSelectionPreview = computed(() => {
   const text = String(props.pendingSelection?.text || '').replace(/\s+/g, ' ').trim()
@@ -970,6 +1021,11 @@ function formatTraceStep(step) {
     inspect_visuals: 'Inspect visuals',
     open_visual: 'Open visual',
     analyze_visual: 'Analyze visual',
+    read_sheet: 'Read spreadsheet',
+    read_docx_paragraphs: 'Read Word paragraphs',
+    propose_sheet_edit: 'Propose spreadsheet edits',
+    propose_docx_edit: 'Propose Word edits',
+    propose_office_deliverable: 'Propose Office deliverable',
     finalize_answer: 'Check evidence',
     generate_answer: 'Generate answer',
     start: 'Prepare document',
@@ -988,6 +1044,11 @@ function formatTraceStep(step) {
     inspect_visuals: '查看图片图表',
     open_visual: '打开视觉证据',
     analyze_visual: '分析视觉证据',
+    read_sheet: '读取电子表格',
+    read_docx_paragraphs: '读取 Word 段落',
+    propose_sheet_edit: '生成表格修改方案',
+    propose_docx_edit: '生成文档修改方案',
+    propose_office_deliverable: '生成 Office 交付物方案',
     finalize_answer: '判断证据',
     generate_answer: '生成回答',
     start: '准备文档',
@@ -1052,6 +1113,11 @@ const AGENT_TOOL_NAMES = new Set([
   'resolve_visual_anchor',
   'cross_document_search',
   'expand_related_documents',
+  'read_sheet',
+  'read_docx_paragraphs',
+  'propose_sheet_edit',
+  'propose_docx_edit',
+  'propose_office_deliverable',
 ])
 
 // Pipeline meta-steps: real work, but not retrieval tool calls.
@@ -1565,7 +1631,9 @@ function evidenceGroups(message) {
     // citation id keeps each referenced paper its own chip instead of collapsing
     // every result into a single "::0" group.
     const key = documentId
-      ? `${documentId}::${page}`
+      ? (page > 0
+        ? `${documentId}::${page}`
+        : `${documentId}::0::${citation?.blockId || item.citationId || citation?.id || groups.length}`)
       : `nodoc::${item.citationId || citation?.id || groups.length}`
     let group = byKey.get(key)
     if (!group) {
@@ -1581,6 +1649,8 @@ function evidenceGroups(message) {
         blockId: citation?.blockId || '',
         quote: item.quote || citation?.quote || '',
         source: item.source,
+        locationLabel: citation?.locationLabel || item.locationLabel || '',
+        sourceType: citation?.sourceType || '',
         sectionTitle: item.sectionTitle || '',
         crossDocName: citationCrossDocName(message, item),
       }
@@ -1657,6 +1727,8 @@ function clickEvidenceGroup(message, group) {
     bboxList: group.bboxList,
     quote: group.quote,
     source: group.source,
+    locationLabel: group.locationLabel || '',
+    sourceType: group.sourceType || '',
   })
 }
 
@@ -1768,6 +1840,9 @@ function eventTargetDocName(event) {
 function evidenceSourceLabel(source) {
   const labels = {
     selection: props.ui.selectedText,
+    'office-viewer': props.ui.selectedText,
+    sheet_source: 'Spreadsheet',
+    docx_paragraph: 'Word paragraph',
     open_section: 'Section',
     open_pages: 'Page',
     inspect_tables: 'Table',
@@ -1783,6 +1858,9 @@ function evidenceSourceLabel(source) {
   }
   const zhLabels = {
     selection: props.ui.selectedText,
+    'office-viewer': props.ui.selectedText,
+    sheet_source: '电子表格',
+    docx_paragraph: 'Word 段落',
     open_section: '章节',
     open_pages: '页面',
     inspect_tables: '表格',
@@ -2277,6 +2355,28 @@ function evidenceSourceLabel(source) {
               </div>
             </div>
 
+            <div
+              v-if="officeProposals(message).length"
+              class="office-proposals-list"
+              v-bind="testAttrs('office-proposals-list')"
+            >
+              <OfficeEditProposalCard
+                v-for="proposal in officeProposals(message)"
+                :key="officeProposalStateKey(message, proposal)"
+                :proposal="proposal"
+                :applied-state="officeProposalStates[officeProposalStateKey(message, proposal)] || null"
+                :collections="collections"
+                :busy="Boolean(officeProposalBusyKeys[officeProposalStateKey(message, proposal)]) || message.status === 'running'"
+                :error="officeProposalErrors[officeProposalStateKey(message, proposal)] || ''"
+                :ui="ui"
+                @apply-edit="emit('apply-office-proposal', { ...$event, turnId: messageTurnId(message), stateKey: officeProposalStateKey(message, proposal) })"
+                @undo-edit="emit('undo-office-proposal', { ...$event, turnId: messageTurnId(message), stateKey: officeProposalStateKey(message, proposal) })"
+                @generate-deliverable="emit('generate-office-deliverable', { ...$event, turnId: messageTurnId(message), stateKey: officeProposalStateKey(message, proposal) })"
+                @save-deliverable-as="emit('save-office-deliverable-as', { ...$event, turnId: messageTurnId(message), stateKey: officeProposalStateKey(message, proposal) })"
+                @open-doc="emit('open-doc', $event)"
+              />
+            </div>
+
             <div v-if="actionableEvidenceGroups(message).length" class="evidence-group">
               <div v-if="answerSourceDocs(message).length" class="evidence-sources">
                 <span class="evidence-sources-label">{{ ui.sources }}</span>
@@ -2554,9 +2654,9 @@ function evidenceSourceLabel(source) {
           {{ ui.imageDropHint }}
         </div>
 
-        <div v-if="pendingSelection" class="pending-selection">
+        <div v-if="pendingSelection" class="pending-selection" v-bind="testAttrs('chat-pending-selection')">
           <div class="pending-selection-head">
-            <span>{{ pendingSelectionLabel }}</span>
+            <span v-bind="testAttrs('chat-pending-selection-label')">{{ pendingSelectionLabel }}</span>
             <button type="button" :title="ui.cancel" :aria-label="ui.cancel" @click="emit('clear-selection')">×</button>
           </div>
           <div class="pending-selection-text">{{ pendingSelectionPreview }}</div>
@@ -5230,5 +5330,12 @@ button.agent-process-head:disabled {
     linear-gradient(135deg, var(--ink) 50%, transparent 50%) calc(100% - 12px) 50% / 5px 5px no-repeat,
     rgba(255, 255, 255, 0.085);
   color: var(--ink);
+}
+
+.office-proposals-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
 }
 </style>

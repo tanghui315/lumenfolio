@@ -430,7 +430,8 @@ mod tests {
     fn prepares_new_target_in_existing_folder() {
         let dir = temp_dir("target");
         let target = prepare_new_pdf_path(&dir.join("new.pdf")).expect("prepare");
-        assert_eq!(target, dir.join("new.pdf"));
+        let expected_dir = fs::canonicalize(&dir).expect("canonicalize temp dir");
+        assert_eq!(target, expected_dir.join("new.pdf"));
         assert!(prepare_new_pdf_path(&dir.join("new.txt")).is_err());
         let _ = fs::remove_dir_all(dir);
     }

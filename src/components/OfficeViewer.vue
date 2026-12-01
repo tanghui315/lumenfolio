@@ -1,30 +1,55 @@
 <script setup>
-import { ref, shallowRef, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { ref, watch, onMounted, onBeforeUnmount, nextTick, defineAsyncComponent } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
+import { testAttrs } from '../testAttrs'
+import OfficeToolbar from './office/OfficeToolbar.vue'
+import OfficeSelectionBar from './office/OfficeSelectionBar.vue'
 
-// Knowledge-base pivot (P3): client-side Office preview. docx → docx-preview
-// (Apache-2.0, high fidelity); xlsx → exceljs parsed into HTML tables; pptx has
-// no clean OSS renderer yet (licensing), so it shows a text-indexed notice.
+const OfficeSheetEditor = defineAsyncComponent(() => import('./office/OfficeSheetEditor.vue'))
+
+// Knowledge-base pivot (P3): client-side Office preview & editing.
+// docx → docx-preview; pptx → @aiden0z/pptx-renderer; xlsx → OfficeSheetEditor
+// backed by Rust read_xlsx_sheet_window + apply_xlsx_patches.
 const props = defineProps({
   documentId: { type: String, required: true },
   contentType: { type: String, required: true },
   title: { type: String, default: '' },
+  indexStatus: { type: String, default: '' },
+  externalChange: { type: Object, default: null },
   // The citation the user clicked in chat, if any. Office sources carry no PDF
-  // geometry, so evidence is anchored by content instead — see applyCitation().
+  // geometry, so evidence is anchored by content/location instead — see applyCitation().
   citation: { type: Object, default: null },
   ui: { type: Object, required: true },
 })
 
+const emit = defineEmits([
+  'ask-selection',
+  'reindex',
+  'reveal',
+  'saved',
+  'dirty-change',
+  'reload-external',
+  'dismiss-external',
+  'error',
+])
+
 const loading = ref(false)
 const error = ref('')
+const actionError = ref('')
 const docxHost = ref(null)
+const docxScrollEl = ref(null)
 const pptxHost = ref(null)
+const pptxScrollEl = ref(null)
+const sheetEditorRef = ref(null)
+const sheetDirty = ref(false)
+const sheetSaving = ref(false)
+const sheetCanUndoWrite = ref(false)
 // True when the deck could not be rendered; falls back to the "text is indexed,
 // ask in chat" note rather than showing an empty pane.
 const pptxFailed = ref(false)
 let pptxViewer = null
-// xlsx: [{ name, rows: [[cell, …], …] }]
-const sheets = shallowRef([])
+let renderSeq = 0
+let isUnmounted = false
 
 async function fetchBytes() {
   const bytes = await invoke('read_document_bytes', { docId: props.documentId })
@@ -43,6 +68,7 @@ async function renderPptx(buffer) {
   if (!pptxHost.value) return
   destroyPptxViewer()
   pptxViewer = await PptxViewer.open(buffer, pptxHost.value, {
+    scrollContainer: pptxScrollEl.value || undefined,
     zipLimits: RECOMMENDED_ZIP_LIMITS,
     lazySlides: true,
     lazyMedia: true,
@@ -61,6 +87,7 @@ function destroyPptxViewer() {
   // Releases blob URLs, observers and DOM — without this every reopen leaks the
   // deck's decoded media.
   try {
+    pptxViewer?.clearSearchHighlights?.()
     pptxViewer?.destroy?.()
   } catch {
     // A half-initialized viewer can throw here; nothing useful to do.
@@ -81,157 +108,84 @@ async function renderDocx(buffer) {
   })
 }
 
-// A preview, not a spreadsheet app: cap the grid so a 50k-row sheet can't spend
-// the UI thread building DOM. Anything beyond is reported under the table.
-const MAX_PREVIEW_ROWS = 500
-const MAX_PREVIEW_COLS = 60
-
-// exceljs indexes rows/columns from 1. These mirror the A1 addresses the agent's
-// read_sheet tool cites, so the user can match "B7" against what it says.
-function columnLetter(index) {
-  let n = index
-  let label = ''
-  while (n > 0) {
-    label = String.fromCharCode(65 + ((n - 1) % 26)) + label
-    n = Math.floor((n - 1) / 26)
-  }
-  return label
-}
-
-function columnIndex(letters) {
-  let n = 0
-  for (const char of letters) n = n * 26 + (char.charCodeAt(0) - 64)
-  return n
-}
-
-// Merged ranges ("B2:D3") → the span to place on the top-left cell, plus every
-// cell the merge swallows. The swallowed ones must NOT be emitted, or the row
-// shifts right; skipping them is what makes multi-level headers line up.
-function parseMerges(worksheet) {
-  const spans = new Map()
-  const covered = new Set()
-  for (const range of worksheet.model?.merges ?? []) {
-    const match = /^([A-Z]+)(\d+):([A-Z]+)(\d+)$/.exec(String(range).toUpperCase())
-    if (!match) continue
-    const top = Number(match[2])
-    const bottom = Number(match[4])
-    const left = columnIndex(match[1])
-    const right = columnIndex(match[3])
-    spans.set(`${top},${left}`, { rowspan: bottom - top + 1, colspan: right - left + 1 })
-    for (let r = top; r <= bottom; r += 1) {
-      for (let c = left; c <= right; c += 1) {
-        if (r !== top || c !== left) covered.add(`${r},${c}`)
-      }
-    }
-  }
-  return { spans, covered }
-}
-
-async function renderXlsx(buffer) {
-  const mod = await import('exceljs')
-  const ExcelJS = mod.default ?? mod
-  const workbook = new ExcelJS.Workbook()
-  await workbook.xlsx.load(buffer)
-  const parsed = []
-  workbook.eachSheet((worksheet) => {
-    const { spans, covered } = parseMerges(worksheet)
-    const totalCols = Math.max(worksheet.columnCount || 0, 1)
-    const totalRows = worksheet.rowCount || 0
-    const columnCount = Math.min(totalCols, MAX_PREVIEW_COLS)
-    const rowCount = Math.min(totalRows, MAX_PREVIEW_ROWS)
-    const columns = Array.from({ length: columnCount }, (_, i) => columnLetter(i + 1))
-    const rows = []
-    // Walk the grid positionally instead of exceljs's eachRow/eachCell: those stop
-    // at the last populated cell of each row, so every row got a different <td>
-    // count and the columns drifted out of alignment.
-    for (let r = 1; r <= rowCount; r += 1) {
-      const row = worksheet.getRow(r)
-      const cells = []
-      for (let c = 1; c <= columnCount; c += 1) {
-        if (covered.has(`${r},${c}`)) continue
-        const cell = row.getCell(c)
-        const span = spans.get(`${r},${c}`)
-        cells.push({
-          key: `${r},${c}`,
-          text: formatCell(cell),
-          // Clamp so a merge running past the preview cap can't overflow the grid.
-          colspan: Math.min(span?.colspan ?? 1, columnCount - c + 1),
-          rowspan: Math.min(span?.rowspan ?? 1, rowCount - r + 1),
-          bold: Boolean(cell.font?.bold),
-          align: cell.alignment?.horizontal || '',
-        })
-      }
-      rows.push({ number: r, cells })
-    }
-    parsed.push({
-      name: worksheet.name,
-      columns,
-      rows,
-      hiddenRows: Math.max(totalRows - rowCount, 0),
-      hiddenCols: Math.max(totalCols - columnCount, 0),
-    })
-  })
-  sheets.value = parsed
-}
-
-function formatCell(cell) {
-  const value = cell?.value
-  if (value == null) return ''
-  if (value instanceof Date) return value.toISOString().slice(0, 10)
-  if (typeof value === 'object') {
-    if (Array.isArray(value.richText)) return value.richText.map((part) => part.text).join('')
-    // Formula cells carry their cached result; hyperlinks carry display text.
-    if (value.result != null) return String(value.result)
-    if (value.text != null) return String(value.text)
-    return ''
-  }
-  // exceljs hands back a percentage as its raw fraction, so 0.85 rendered as
-  // "0.85". Apply the format's own precision to show "85%".
-  if (typeof value === 'number' && typeof cell.numFmt === 'string' && cell.numFmt.includes('%')) {
-    const decimals = (cell.numFmt.split('.')[1] || '').replace(/[^0#]/g, '').length
-    return `${(value * 100).toFixed(decimals)}%`
-  }
-  return String(value)
-}
-
-// ── Citation anchoring ──────────────────────────────────────────────────────
-// A PDF citation carries page + bbox; an Office one carries neither (the block
-// index writes page 0 and an empty bbox). So evidence is located by content:
-//   * xlsx — the indexed row record is deliberately unlike the rendered cells
-//     ("Region: West | Revenue: 3140" vs three columns), so text search could
-//     never find it. Extraction prefixes each record with `Sheet!row`, which is
-//     parsed back out here and matched against the rendered row.
-//   * docx — the indexed block IS the paragraph text, so a normalized text match
-//     against the rendered DOM is both simpler and sturdier than counting
-//     paragraphs (headings, tables and lists desynchronize any ordinal).
-
-// `${sheetIndex}:${rowNumber}` of the row to highlight, or '' for none.
-const citedRow = ref('')
-
-// Keep in sync with extract_xlsx in src-tauri/src/office.rs, which emits
-// "<sheet>!<row> · <record>". Greedy up to the last '!' so a sheet name
-// containing '!' still parses.
-const SHEET_ROW_RE = /^(.*)!(\d+)\s+·\s/
-
 function normalizeText(value) {
   return String(value || '').replace(/\s+/g, ' ').trim()
 }
 
-function applyXlsxCitation(quote) {
-  citedRow.value = ''
-  const match = SHEET_ROW_RE.exec(quote)
-  if (!match) return
-  const [, sheetName, rowText] = match
-  const wanted = normalizeText(sheetName).toLowerCase()
-  let index = sheets.value.findIndex((sheet) => normalizeText(sheet.name).toLowerCase() === wanted)
-  // A single-sheet workbook stays useful even if the name drifted (renamed after
-  // indexing); with several sheets, guessing the wrong one would be worse.
-  if (index < 0 && sheets.value.length === 1) index = 0
-  if (index < 0) return
-  const key = `${index}:${Number(rowText)}`
-  // Only claim a hit if that row is actually rendered (it may be past the cap).
-  if (!sheets.value[index].rows.some((row) => `${index}:${row.number}` === key)) return
-  citedRow.value = key
+function clearPptxHighlights() {
+  try {
+    pptxViewer?.clearSearchHighlights?.()
+  } catch {
+    // Viewer may already be disposed.
+  }
+  pptxHost.value
+    ?.querySelectorAll('.office-cite-hit')
+    .forEach((el) => el.classList.remove('office-cite-hit'))
+}
+
+function stripSlideQuotePrefix(quote) {
+  return normalizeText(
+    String(quote || '')
+      .replace(/^Slide\s+\d+(?:\s+notes)?\s*·\s*/i, '')
+      .replace(/(\.{3}|…)$/, ''),
+  )
+}
+
+function findPptxSearchHits(viewer, query, targetSlideIndex = -1) {
+  if (!viewer?.searchText || !query || query.length < 3) return []
+  const candidates = [query]
+  if (query.length > 48) {
+    const firstSentence = query.split(/[。.!?;\n]/).map((s) => s.trim()).find((s) => s.length >= 6)
+    if (firstSentence) candidates.push(firstSentence.slice(0, 48))
+    candidates.push(query.slice(0, 36))
+  }
+  for (const candidate of candidates) {
+    try {
+      const rawHits = viewer.searchText(candidate)
+      if (!Array.isArray(rawHits) || rawHits.length === 0) continue
+      const scopedHits = targetSlideIndex >= 0
+        ? rawHits.filter((hit) => hit?.slideIndex === targetSlideIndex)
+        : rawHits
+      if (scopedHits.length > 0) return scopedHits
+    } catch {
+      // Ignore query edge cases and continue to fallback.
+    }
+  }
+  return []
+}
+
+async function applyPptxCitation(citation) {
+  clearPptxHighlights()
+  if (!pptxViewer || !pptxHost.value) return
+
+  const pageNum = Number(citation?.page || 0)
+  const targetSlideIndex = pageNum > 0 ? pageNum - 1 : -1
+  const query = stripSlideQuotePrefix(citation?.quote || '')
+
+  let hits = findPptxSearchHits(pptxViewer, query, targetSlideIndex)
+  if (targetSlideIndex >= 0) {
+    hits = hits.filter((hit) => hit?.slideIndex === targetSlideIndex)
+  }
+
+  if (hits.length > 0 && typeof pptxViewer.highlightSearchResult === 'function') {
+    await pptxViewer.highlightSearchResult(hits[0], {
+      className: 'office-cite-hit',
+      scrollIntoView: { behavior: 'smooth', block: 'center' },
+    })
+    return
+  }
+
+  if (targetSlideIndex >= 0) {
+    if (typeof pptxViewer.goToSlide === 'function') {
+      await pptxViewer.goToSlide(targetSlideIndex, { behavior: 'smooth', block: 'center' })
+    }
+    await nextTick()
+    const slideEl = pptxHost.value?.querySelector(`[data-slide-index="${targetSlideIndex}"]`)
+    if (slideEl) {
+      slideEl.classList.add('office-cite-hit')
+      slideEl.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    }
+  }
 }
 
 function applyDocxCitation(quote) {
@@ -239,49 +193,80 @@ function applyDocxCitation(quote) {
   if (!host) return
   host.querySelectorAll('.office-cite-hit').forEach((el) => el.classList.remove('office-cite-hit'))
   // Long quotes are truncated head-first with a trailing "..." (truncate_chars in
-  // the RAG layer); that marker is not in the rendered text, so drop it or the
-  // prefix match below can never succeed.
-  const needle = normalizeText(quote).replace(/(\.{3}|…)$/, '').trim()
-  if (needle.length < 4) return
+  // the RAG layer); also strip read_docx_paragraphs headers ("### Title ..."),
+  // pagination footers, and per-paragraph markers ("[P12 · body · editable]").
+  const cleanedRaw = String(quote || '')
+    .replace(/^###[^\n]*\n+/, '')
+    .replace(/\n_\[showing[^\n]*\]_\s*$/i, '')
+  const candidateLines = cleanedRaw
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^\[P\d+(?:\s*·\s*[^\]]+)?\]\s*/i, ''))
+    .map((line) => normalizeText(line).replace(/(\.{3}|…)$/, '').trim())
+    .filter((line) => line.length >= 4)
+  const combinedNeedle = normalizeText(candidateLines.join(' '))
+  if (combinedNeedle.length < 4) return
+
   const nodes = Array.from(host.querySelectorAll('p, li, td, th, h1, h2, h3, h4, h5, h6'))
   const scored = nodes
     .map((el) => ({ el, text: normalizeText(el.textContent) }))
     .filter((entry) => entry.text.length > 0)
-  const hit =
-    scored.find((entry) => entry.text === needle)
-    // The quote may be truncated by the retrieval quote cap, so a prefix counts.
-    || scored.find((entry) => entry.text.includes(needle))
-    // Or the block may have merged runs the renderer splits across elements.
-    || scored.find((entry) => entry.text.length > 24 && needle.includes(entry.text))
+
+  const needles = [combinedNeedle, ...candidateLines]
+  let hit = null
+  for (const needle of needles) {
+    hit =
+      scored.find((entry) => entry.text === needle)
+      // The quote may be truncated by the retrieval quote cap, so a prefix counts.
+      || scored.find((entry) => entry.text.includes(needle))
+      // Or the block may have merged runs the renderer splits across elements.
+      || scored.find((entry) => entry.text.length > 24 && needle.includes(entry.text))
+    if (hit) break
+  }
   if (!hit) return
   hit.el.classList.add('office-cite-hit')
   hit.el.scrollIntoView({ block: 'center', behavior: 'smooth' })
 }
 
 async function applyCitation() {
-  const quote = props.citation?.quote
-  if (!quote || props.citation?.documentId !== props.documentId) {
-    citedRow.value = ''
+  const citation = props.citation
+  if (!citation || citation.documentId !== props.documentId) {
+    clearPptxHighlights()
+    docxHost.value
+      ?.querySelectorAll('.office-cite-hit')
+      .forEach((el) => el.classList.remove('office-cite-hit'))
     return
   }
   if (props.contentType === 'xlsx') {
-    applyXlsxCitation(quote)
     await nextTick()
-    const el = document.querySelector(`[data-cited-row="${citedRow.value}"]`)
-    el?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    await sheetEditorRef.value?.applyCitation?.(citation)
   } else if (props.contentType === 'docx') {
-    applyDocxCitation(quote)
+    if (citation.quote) applyDocxCitation(citation.quote)
+  } else if (props.contentType === 'pptx') {
+    await applyPptxCitation(citation)
   }
 }
 
 async function load() {
+  const seq = ++renderSeq
   loading.value = true
   error.value = ''
-  sheets.value = []
+  actionError.value = ''
+  sheetDirty.value = false
+  sheetSaving.value = false
+  sheetCanUndoWrite.value = false
   pptxFailed.value = false
   destroyPptxViewer()
   try {
+    if (props.contentType === 'xlsx') {
+      // OfficeSheetEditor loads paged windows directly via read_xlsx_sheet_window.
+      loading.value = false
+      await nextTick()
+      if (seq !== renderSeq || isUnmounted) return
+      await applyCitation()
+      return
+    }
     const buffer = await fetchBytes()
+    if (seq !== renderSeq || isUnmounted) return
     if (props.contentType === 'pptx') {
       // Same ordering reason as docx: the host is behind the `v-if="loading"`
       // chain, so drop the flag first to mount it, then render into it.
@@ -289,11 +274,14 @@ async function load() {
       try {
         await renderPptx(buffer)
       } catch (err) {
+        if (seq !== renderSeq || isUnmounted) return
         // A deck we can't lay out is still fully indexed and askable — degrade to
         // the notice instead of an error page.
         console.warn('pptx render failed', err)
         pptxFailed.value = true
       }
+      if (seq !== renderSeq || isUnmounted) return
+      if (!pptxFailed.value) await applyCitation()
       return
     }
     if (props.contentType === 'docx') {
@@ -302,28 +290,188 @@ async function load() {
       // it (renderDocx awaits nextTick before touching docxHost).
       loading.value = false
       await renderDocx(buffer)
-    } else if (props.contentType === 'xlsx') {
-      await renderXlsx(buffer)
+      if (seq !== renderSeq || isUnmounted) return
     }
     // A cross-document citation click switches tabs, so this component often
     // mounts with a citation already pending — anchor once the render exists.
     await applyCitation()
   } catch (err) {
-    error.value = err?.message || String(err)
+    if (seq === renderSeq && !isUnmounted) {
+      error.value = err?.message || String(err)
+    }
   } finally {
-    loading.value = false
+    if (seq === renderSeq && !isUnmounted) {
+      loading.value = false
+    }
   }
 }
 
-onMounted(load)
+async function reloadFromDisk() {
+  const seq = ++renderSeq
+  actionError.value = ''
+  if (props.contentType === 'xlsx') {
+    await nextTick()
+    if (seq !== renderSeq || isUnmounted) return false
+    const reloaded = await sheetEditorRef.value?.reloadFromDisk?.()
+    return reloaded !== false
+  }
+  const scrollEl = props.contentType === 'docx' ? docxScrollEl.value : pptxScrollEl.value
+  const prevTop = scrollEl?.scrollTop || 0
+  const prevLeft = scrollEl?.scrollLeft || 0
+  try {
+    const buffer = await fetchBytes()
+    if (seq !== renderSeq || isUnmounted) return false
+    error.value = ''
+    if (props.contentType === 'docx') {
+      await renderDocx(buffer)
+      if (seq !== renderSeq || isUnmounted) return false
+    } else if (props.contentType === 'pptx') {
+      pptxFailed.value = false
+      await nextTick()
+      if (seq !== renderSeq || isUnmounted) return false
+      try {
+        await renderPptx(buffer)
+      } catch (err) {
+        if (seq !== renderSeq || isUnmounted) return false
+        console.warn('pptx reload failed', err)
+        pptxFailed.value = true
+      }
+      if (seq !== renderSeq || isUnmounted) return false
+    }
+    await nextTick()
+    if (seq !== renderSeq || isUnmounted) return false
+    const targetScroll = props.contentType === 'docx' ? docxScrollEl.value : pptxScrollEl.value
+    if (targetScroll) {
+      targetScroll.scrollTop = prevTop
+      targetScroll.scrollLeft = prevLeft
+    }
+    return true
+  } catch (err) {
+    if (seq === renderSeq && !isUnmounted) {
+      actionError.value = err?.message || String(err)
+    }
+    return false
+  }
+}
+
+async function openInSystemApp() {
+  actionError.value = ''
+  try {
+    await invoke('open_document_in_default_app', { documentId: props.documentId })
+  } catch (err) {
+    actionError.value = err?.message || String(err)
+  }
+}
+
+function handleDirtyChange(dirty) {
+  sheetDirty.value = Boolean(dirty)
+  emit('dirty-change', Boolean(dirty))
+}
+
+function handleSavingChange(saving) {
+  sheetSaving.value = Boolean(saving)
+}
+
+function handleCanUndoWriteChange(canUndo) {
+  sheetCanUndoWrite.value = Boolean(canUndo)
+}
+
+function handleSheetSaved(payload) {
+  actionError.value = ''
+  emit('saved', payload)
+}
+
+function handleSheetError(err) {
+  const msg = typeof err === 'string' ? err : (err?.message || String(err || ''))
+  actionError.value = msg
+  if (msg) emit('error', msg)
+}
+
+function handleReloadExternalClick() {
+  void reloadFromDisk().then((ok) => {
+    if (ok) emit('reload-external')
+  })
+}
+
+function isDirty() {
+  if (props.contentType !== 'xlsx') return false
+  return Boolean(sheetDirty.value || sheetEditorRef.value?.isDirty?.())
+}
+
+async function flushSave() {
+  if (props.contentType !== 'xlsx') return true
+  return await sheetEditorRef.value?.flushSave?.()
+}
+
+function discardChanges() {
+  if (props.contentType === 'xlsx') {
+    sheetEditorRef.value?.discardChanges?.()
+    sheetDirty.value = false
+    emit('dirty-change', false)
+  }
+}
+
+async function undoLastWrite() {
+  if (isDirty()) {
+    actionError.value = props.ui?.officeUndoDirtyHint || ''
+    return
+  }
+  if (props.contentType === 'xlsx') {
+    await sheetEditorRef.value?.undoLastWrite?.()
+  }
+}
+
+defineExpose({
+  isDirty,
+  flushSave,
+  discardChanges,
+  reloadFromDisk,
+})
+
+onMounted(() => {
+  isUnmounted = false
+  void load()
+})
 watch(() => props.documentId, load)
 // Clicking another citation in the same open document re-anchors without reload.
 watch(() => props.citation, applyCitation)
-onBeforeUnmount(destroyPptxViewer)
+onBeforeUnmount(() => {
+  isUnmounted = true
+  renderSeq += 1
+  destroyPptxViewer()
+})
 </script>
 
 <template>
-  <div class="office-viewer">
+  <div class="office-viewer" v-bind="testAttrs('office-viewer', { contentType })">
+    <OfficeToolbar
+      :title="title"
+      :content-type="contentType"
+      :index-status="indexStatus"
+      :is-dirty="sheetDirty"
+      :saving="sheetSaving"
+      :can-undo-write="sheetCanUndoWrite"
+      :external-change="externalChange"
+      :ui="ui"
+      @open-system="openInSystemApp"
+      @reveal="emit('reveal')"
+      @reindex="emit('reindex')"
+      @save="flushSave"
+      @undo-write="undoLastWrite"
+      @reload-external="handleReloadExternalClick"
+      @dismiss-external="emit('dismiss-external')"
+    />
+
+    <div v-if="actionError" class="office-action-error" role="alert">
+      <span>{{ actionError }}</span>
+      <button
+        type="button"
+        class="office-action-error-close"
+        :aria-label="ui.dismiss || 'Dismiss'"
+        @click="actionError = ''"
+      >×</button>
+    </div>
+
     <p v-if="loading" class="office-status">{{ ui.loading || 'Loading…' }}</p>
     <p v-else-if="error" class="office-status office-error">{{ error }}</p>
 
@@ -335,62 +483,78 @@ onBeforeUnmount(destroyPptxViewer)
       <p class="office-placeholder-note">{{ ui.pptxPreviewNote }}</p>
     </div>
 
-    <div v-else-if="contentType === 'pptx'" class="office-pptx-scroll">
-      <div ref="pptxHost" class="office-pptx-host"></div>
+    <div v-else-if="contentType === 'pptx'" ref="pptxScrollEl" class="office-pptx-scroll">
+      <div ref="pptxHost" class="office-pptx-host" v-bind="testAttrs('office-pptx-host')"></div>
+      <OfficeSelectionBar
+        :host-el="pptxHost"
+        :bounds-el="pptxScrollEl"
+        :content-type="contentType"
+        :document-id="documentId"
+        :ui="ui"
+        @ask-selection="emit('ask-selection', $event)"
+      />
     </div>
 
     <!-- docx: rendered by docx-preview into this host. -->
-    <div v-else-if="contentType === 'docx'" class="office-docx-scroll">
-      <div ref="docxHost" class="office-docx-host"></div>
+    <div v-else-if="contentType === 'docx'" ref="docxScrollEl" class="office-docx-scroll">
+      <div ref="docxHost" class="office-docx-host" v-bind="testAttrs('office-docx-host')"></div>
+      <OfficeSelectionBar
+        :host-el="docxHost"
+        :bounds-el="docxScrollEl"
+        :content-type="contentType"
+        :document-id="documentId"
+        :ui="ui"
+        @ask-selection="emit('ask-selection', $event)"
+      />
     </div>
 
-    <!-- xlsx: per-sheet grid with A1 row/column headers and honored merges. -->
-    <div v-else-if="contentType === 'xlsx'" class="office-xlsx-scroll">
-      <section v-for="(sheet, sheetIndex) in sheets" :key="sheet.name" class="office-sheet">
-        <h3 class="office-sheet-name">{{ sheet.name }}</h3>
-        <table class="office-table">
-          <thead>
-            <tr>
-              <th class="office-corner"></th>
-              <th v-for="col in sheet.columns" :key="col" class="office-colhead">{{ col }}</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr
-              v-for="row in sheet.rows"
-              :key="row.number"
-              :data-cited-row="`${sheetIndex}:${row.number}`"
-              :class="{ 'is-cited': citedRow === `${sheetIndex}:${row.number}` }"
-            >
-              <th class="office-rowhead">{{ row.number }}</th>
-              <td
-                v-for="cell in row.cells"
-                :key="cell.key"
-                :colspan="cell.colspan"
-                :rowspan="cell.rowspan"
-                :class="{ 'is-bold': cell.bold }"
-                :style="cell.align ? { textAlign: cell.align } : null"
-              >{{ cell.text }}</td>
-            </tr>
-          </tbody>
-        </table>
-        <p v-if="sheet.hiddenRows || sheet.hiddenCols" class="office-sheet-note">
-          {{ ui.sheetPreviewTruncated || 'Preview truncated' }}
-          <template v-if="sheet.hiddenRows">· +{{ sheet.hiddenRows }} rows</template>
-          <template v-if="sheet.hiddenCols">· +{{ sheet.hiddenCols }} cols</template>
-        </p>
-      </section>
-    </div>
+    <!-- xlsx: Rust-paged virtual-scroll spreadsheet editor. -->
+    <OfficeSheetEditor
+      v-else-if="contentType === 'xlsx'"
+      ref="sheetEditorRef"
+      :document-id="documentId"
+      :citation="citation"
+      :ui="ui"
+      @dirty-change="handleDirtyChange"
+      @saving-change="handleSavingChange"
+      @can-undo-write-change="handleCanUndoWriteChange"
+      @ask-selection="emit('ask-selection', $event)"
+      @saved="handleSheetSaved"
+      @error="handleSheetError"
+    />
   </div>
 </template>
 
 <style scoped>
 .office-viewer {
+  position: relative;
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
   background: var(--surface-1);
+}
+
+.office-action-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 14px;
+  background: var(--danger-tint);
+  border-bottom: 1px solid var(--danger-line);
+  color: var(--danger);
+  font-size: 12px;
+}
+
+.office-action-error-close {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-size: 15px;
+  line-height: 1;
+  padding: 2px 4px;
 }
 
 .office-status {
@@ -432,8 +596,8 @@ onBeforeUnmount(destroyPptxViewer)
 }
 
 .office-docx-scroll,
-.office-xlsx-scroll,
 .office-pptx-scroll {
+  position: relative;
   flex: 1;
   min-height: 0;
   overflow: auto;
@@ -467,104 +631,24 @@ onBeforeUnmount(destroyPptxViewer)
   padding: 0;
 }
 
-.office-sheet {
-  margin-bottom: 24px;
-}
-
-.office-sheet-name {
-  font-size: 13px;
-  color: var(--ink-3);
-  margin: 0 0 8px;
-}
-
-.office-table {
-  border-collapse: collapse;
-  font-size: 13px;
-  color: var(--ink);
-}
-
-.office-table th,
-.office-table td {
-  border: 1px solid var(--line);
-  padding: 4px 8px;
-  white-space: nowrap;
-  max-width: 320px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  vertical-align: middle;
-}
-
-/* Row numbers / column letters mirror the A1 addresses read_sheet reports, so a
-   cell the agent cites ("B7") can be found by eye. They stay pinned while the
-   grid scrolls. */
-.office-corner,
-.office-colhead,
-.office-rowhead {
-  position: sticky;
-  background: var(--surface-1);
-  color: var(--ink-3);
-  font-size: 11px;
-  font-weight: var(--w-strong);
-  text-align: center;
-}
-
-.office-corner,
-.office-colhead {
-  top: 0;
-}
-
-.office-corner,
-.office-rowhead {
-  left: 0;
-}
-
-.office-corner {
-  z-index: 3;
-}
-
-.office-colhead {
-  z-index: 2;
-}
-
-.office-rowhead {
-  z-index: 1;
-}
-
-/* Deliberately a raw 700, not --w-strong: this class mirrors the workbook's own
-   bold formatting, so it reports the document rather than styling the app.
-   Toning it down to the UI weight would misrepresent the file. */
-.office-table .is-bold {
-  font-weight: 700;
-  color: var(--ink);
-}
-
-.office-sheet-note {
-  margin: 6px 0 0;
-  font-size: 11px;
-  color: var(--ink-3);
-}
-
-/* Evidence anchoring: the row (xlsx) or paragraph (docx) a chat citation points
-   at. Sustained tint so it stays findable after the scroll, plus a one-shot
-   pulse to catch the eye on arrival. */
-.office-table tr.is-cited td {
-  background: var(--warning-tint);
-  box-shadow: inset 0 0 0 1px var(--warning-line);
-}
-
-.office-table tr.is-cited th {
-  color: var(--ink);
-}
-
-.office-docx-host :deep(.office-cite-hit) {
+/* Evidence anchoring: the paragraph (docx) or slide/match (pptx) a chat
+   citation points at. Sustained tint so it stays findable after the scroll,
+   plus a one-shot pulse to catch the eye on arrival. */
+.office-docx-host :deep(.office-cite-hit),
+.office-pptx-host :deep(.office-cite-hit) {
   background: var(--warning-tint);
   border-radius: var(--r-xs);
   box-shadow: 0 0 0 3px var(--warning-tint);
 }
 
-.office-table tr.is-cited td,
-.office-docx-host :deep(.office-cite-hit) {
-  animation: office-cite-pulse 1.1s ease-out 1;
+.office-pptx-host :deep([data-slide-index].office-cite-hit) {
+  background: transparent;
+  box-shadow: 0 0 0 3px var(--warning-line), 0 8px 24px var(--warning-tint);
+}
+
+.office-docx-host :deep(.office-cite-hit),
+.office-pptx-host :deep(.office-cite-hit) {
+  animation: office-cite-pulse 1.1s var(--ease) 1;
 }
 
 @keyframes office-cite-pulse {
@@ -574,8 +658,8 @@ onBeforeUnmount(destroyPptxViewer)
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .office-table tr.is-cited td,
-  .office-docx-host :deep(.office-cite-hit) {
+  .office-docx-host :deep(.office-cite-hit),
+  .office-pptx-host :deep(.office-cite-hit) {
     animation: none;
   }
 }

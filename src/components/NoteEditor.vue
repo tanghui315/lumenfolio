@@ -8,6 +8,7 @@ import { markdown } from '@codemirror/lang-markdown'
 import { syntaxHighlighting, defaultHighlightStyle } from '@codemirror/language'
 import MarkdownText from './MarkdownText.vue'
 import { usePersistedRef } from '../persistedState.js'
+import { testAttrs } from '../testAttrs'
 
 // Knowledge-base pivot (P2): the Markdown editor for authored sources (notes,
 // web clips, imported markdown/text). Body is plain Markdown — saving re-chunks
@@ -27,8 +28,10 @@ const contentType = ref('note')
 const sourceUrl = ref('')
 const loading = ref(false)
 const saving = ref(false)
+const exportingDocx = ref(false)
 const error = ref('')
 const savedFlash = ref(false)
+const exportedDocxFlash = ref(false)
 // Wikilink graph: { outbound: [{title, documentId|null}], backlinks: [{documentId, title}] }
 const links = ref({ outbound: [], backlinks: [] })
 
@@ -39,6 +42,7 @@ const editorHost = ref(null)
 const titleInput = ref(null)
 let view = null
 let savedFlashTimer = null
+let exportedFlashTimer = null
 
 // Live (Typora-style) editing via Milkdown's Crepe. It reads/writes the SAME
 // `body` ref as the CodeMirror source editor, so save / dirty / autosave / wikilink
@@ -442,6 +446,33 @@ function flashSaved() {
   }, 1800)
 }
 
+function flashExportedDocx() {
+  exportedDocxFlash.value = true
+  if (exportedFlashTimer) clearTimeout(exportedFlashTimer)
+  exportedFlashTimer = setTimeout(() => {
+    exportedDocxFlash.value = false
+  }, 2400)
+}
+
+async function exportToDocx() {
+  if (loading.value || exportingDocx.value) return
+  exportingDocx.value = true
+  error.value = ''
+  try {
+    await flushSave()
+    const savedPath = await invoke('export_note_to_docx', {
+      documentId: props.documentId,
+      title: title.value || null,
+      content: body.value ?? null,
+    })
+    if (savedPath) flashExportedDocx()
+  } catch (err) {
+    error.value = err?.message || String(err)
+  } finally {
+    exportingDocx.value = false
+  }
+}
+
 function onKeydown(event) {
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
     event.preventDefault()
@@ -496,6 +527,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('pointermove', onDividerDrag)
   window.removeEventListener('pointerup', stopDividerDrag)
   if (savedFlashTimer) clearTimeout(savedFlashTimer)
+  if (exportedFlashTimer) clearTimeout(exportedFlashTimer)
   if (view) {
     view.destroy()
     view = null
@@ -578,6 +610,14 @@ const editorTheme = EditorView.theme(
           >{{ ui.viewPreview || 'Preview' }}</button>
         </div>
         <span class="note-kind-badge">{{ sourceLabel }}</span>
+        <button
+          type="button"
+          class="note-export-btn"
+          :disabled="loading || exportingDocx"
+          :title="ui.exportNoteToDocx || 'Export to Word (.docx)'"
+          v-bind="testAttrs('note-export-docx')"
+          @click="exportToDocx"
+        >{{ exportingDocx ? (ui.exportingDocx || 'Exporting…') : (ui.exportNoteToDocxShort || 'Export .docx') }}</button>
         <a
           v-if="sourceUrl"
           class="note-source-link"
@@ -589,6 +629,7 @@ const editorTheme = EditorView.theme(
         <!-- Autosaved: no Save button. This is a status read-out, not a control —
              Cmd+S still forces an immediate save for anyone who reaches for it. -->
         <span v-if="saving" class="note-index-status">{{ ui.saving || 'Saving…' }}</span>
+        <span v-else-if="exportedDocxFlash" class="note-index-status note-saved">{{ ui.exportNoteToDocxDone || 'Exported to Word.' }}</span>
         <span v-else-if="indexStatus === 'indexing'" class="note-index-status">{{ ui.indexing || 'Indexing…' }}</span>
         <span v-else-if="savedFlash" class="note-index-status note-saved">{{ ui.savedAndIndexed || 'Saved' }}</span>
       </div>
@@ -736,6 +777,29 @@ const editorTheme = EditorView.theme(
   border: 1px solid var(--line);
   border-radius: var(--r-sm);
   padding: 2px 7px;
+}
+
+.note-export-btn {
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-hover);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  padding: 3px 9px;
+  cursor: pointer;
+  font-family: inherit;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+
+.note-export-btn:hover:not(:disabled) {
+  background: var(--accent-tint);
+  border-color: var(--accent-line);
+  color: var(--ink);
+}
+
+.note-export-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .note-source-link {

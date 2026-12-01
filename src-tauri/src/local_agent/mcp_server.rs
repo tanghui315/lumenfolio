@@ -185,8 +185,13 @@ impl ServerHandler for LumenfolioMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        let tools = rag::rag_tool_specs_for_capabilities(false, self.web_enabled_for_scope())
-            .into_iter()
+        let tools = rag::rag_tool_specs_for_capabilities(RagToolCapabilities {
+            vision_enabled: false,
+            web_enabled: self.web_enabled_for_scope(),
+            proposals_enabled: false,
+            ..RagToolCapabilities::default()
+        })
+        .into_iter()
             .map(|spec| {
                 let schema = spec.input_schema.as_object().cloned().unwrap_or_default();
                 Tool::new(spec.name, spec.description, Arc::new(schema))
@@ -225,6 +230,7 @@ impl ServerHandler for LumenfolioMcpServer {
                 RagToolCapabilities {
                     vision_enabled: false,
                     web_enabled: self.web_enabled_for_scope(),
+                    proposals_enabled: false,
                     max_quote_chars: MCP_MAX_QUOTE_CHARS,
                 },
             );
@@ -258,22 +264,41 @@ impl ServerHandler for LumenfolioMcpServer {
             (output, image_paths)
         };
 
-        let rendered = render_citations(&output.citations);
-        if let Ok(mut sink) = self.citations.lock() {
-            sink.extend(output.citations);
-        }
-        if let Ok(mut sink) = self.candidates.lock() {
-            sink.extend(output.trace_candidates);
-        }
-
-        let mut contents = vec![Content::text(rendered)];
-        for path in image_paths {
-            if let Some(image) = read_image_content(&path) {
-                contents.push(image);
+        if output.tool_call.status != "error" && output.tool_call.error.is_none() {
+            if let Ok(mut sink) = self.citations.lock() {
+                sink.extend(output.citations.clone());
+            }
+            if let Ok(mut sink) = self.candidates.lock() {
+                sink.extend(output.trace_candidates.clone());
             }
         }
-        Ok(CallToolResult::success(contents))
+
+        Ok(mcp_tool_result_from_output(&output, &image_paths))
     }
+}
+
+fn mcp_tool_result_from_output(
+    output: &rag::RagToolExecutionOutput,
+    image_paths: &[String],
+) -> CallToolResult {
+    if output.tool_call.status == "error" || output.tool_call.error.is_some() {
+        let message = output
+            .tool_call
+            .error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Tool call failed.");
+        return CallToolResult::error(vec![Content::text(message.to_string())]);
+    }
+    let rendered = render_citations(&output.citations);
+    let mut contents = vec![Content::text(rendered)];
+    for path in image_paths {
+        if let Some(image) = read_image_content(path) {
+            contents.push(image);
+        }
+    }
+    CallToolResult::success(contents)
 }
 
 /// Tools that surface figures/charts — their citations carry a visual asset id in
@@ -624,5 +649,46 @@ mod tests {
         assert!(VISUAL_TOOLS.contains(&"open_visual"));
         assert!(VISUAL_TOOLS.contains(&"resolve_visual_anchor"));
         assert!(!VISUAL_TOOLS.contains(&"search_chunks"));
+    }
+
+    #[test]
+    fn mcp_tool_catalog_never_exposes_proposal_tools() {
+        for web_enabled in [false, true] {
+            let names: Vec<&'static str> = rag::rag_tool_specs_for_capabilities(RagToolCapabilities {
+                vision_enabled: false,
+                web_enabled,
+                proposals_enabled: false,
+                ..RagToolCapabilities::default()
+            })
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect();
+            assert!(!names.iter().any(|name| name.starts_with("propose_")));
+            assert!(names.contains(&"read_sheet"));
+            assert!(names.contains(&"read_docx_paragraphs"));
+        }
+    }
+
+    #[test]
+    fn mcp_tool_result_surfaces_underlying_tool_error() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE documents (id TEXT PRIMARY KEY, title TEXT, content_type TEXT, path TEXT);",
+        )
+        .unwrap();
+        let output = rag::execute_rag_tool_call_for_capabilities(
+            &conn,
+            "missing-doc",
+            &[],
+            "read_sheet",
+            &serde_json::json!({}),
+            "",
+            RagToolCapabilities::default(),
+        );
+        assert_eq!(output.tool_call.status, "error");
+        let result = mcp_tool_result_from_output(&output, &[]);
+        assert_eq!(result.is_error, Some(true));
+        let rendered = serde_json::to_string(&result.content).unwrap();
+        assert!(rendered.contains("Document not found"), "{rendered}");
     }
 }
