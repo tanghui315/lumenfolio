@@ -43,6 +43,7 @@
     "docx-preview": "^0.3.7",
     "dompurify": "^3.4.11",
     "exceljs": "^4.4.0",
+    "fast-formula-parser": "^1.0.19",
     "graphology": "^0.26.0",
     "graphology-communities-louvain": "^2.0.2",
     "graphology-layout-forceatlas2": "^0.10.1",
@@ -50,6 +51,7 @@
     "markdown-it": "^14.1.1",
     "markdown-it-link-attributes": "^4.0.1",
     "pdfjs-dist": "^5.6.205",
+    "pptxgenjs": "^4.0.1",
     "sigma": "^3.0.3",
     "vue": "^3.5.13"
   },
