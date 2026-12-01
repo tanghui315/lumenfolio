@@ -14,20 +14,15 @@ const MAX_INDEX_RERUNS: usize = 16;
 /// File metadata snapshot (`file_size`, `modified`) stored on `documents` for
 /// emitting updated file stats alongside `DocumentIndexEventOutput` in Wave 2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[allow(dead_code)]
 pub(crate) struct DocumentFileMetadata {
     pub file_size: Option<u64>,
     pub modified: Option<u64>,
 }
 
-#[allow(dead_code)]
-pub(crate) fn load_document_file_metadata(
+fn load_document_file_metadata_conn(
     document_id: &str,
-    database: &AppDatabase,
+    conn: &rusqlite::Connection,
 ) -> DocumentFileMetadata {
-    let Ok(conn) = database.conn.lock() else {
-        return DocumentFileMetadata::default();
-    };
     conn.query_row(
         "SELECT file_size, modified FROM documents WHERE id = ?1 LIMIT 1",
         params![document_id],
@@ -48,6 +43,26 @@ pub(crate) fn load_document_file_metadata(
     .ok()
     .flatten()
     .unwrap_or_default()
+}
+
+pub(crate) fn load_document_file_metadata(
+    document_id: &str,
+    database: &AppDatabase,
+) -> DocumentFileMetadata {
+    let Ok(conn) = database.conn.lock() else {
+        return DocumentFileMetadata::default();
+    };
+    load_document_file_metadata_conn(document_id, &conn)
+}
+
+fn try_load_document_file_metadata(
+    document_id: &str,
+    database: &AppDatabase,
+) -> DocumentFileMetadata {
+    let Ok(conn) = database.conn.try_lock() else {
+        return DocumentFileMetadata::default();
+    };
+    load_document_file_metadata_conn(document_id, &conn)
 }
 
 #[tauri::command]
@@ -487,6 +502,7 @@ pub(crate) fn enqueue_document_reindex(
 
     let database = app.state::<AppDatabase>();
     let queued_now = queue_text_index_job(&document_id, &database)?;
+    let queued_meta = load_document_file_metadata(&document_id, &database);
     let queued = DocumentIndexEventOutput {
         document_id: document_id.clone(),
         status: "queued".to_string(),
@@ -499,6 +515,8 @@ pub(crate) fn enqueue_document_reindex(
         visual_index_status: "pending".to_string(),
         visual_index_version: 0,
         visual_index_error: String::new(),
+        file_size: queued_meta.file_size,
+        modified: queued_meta.modified,
         error: String::new(),
     };
     if !queued_now {
@@ -518,6 +536,10 @@ pub(crate) fn enqueue_document_reindex(
                 "indexVersion": CURRENT_INDEX_VERSION,
             }),
         );
+        let start_meta = {
+            let database = task_app.state::<AppDatabase>();
+            load_document_file_metadata(&document_id, &database)
+        };
         emit_document_index_event(
             &task_app,
             DocumentIndexEventOutput {
@@ -532,6 +554,8 @@ pub(crate) fn enqueue_document_reindex(
                 visual_index_status: "pending".to_string(),
                 visual_index_version: 0,
                 visual_index_error: String::new(),
+                file_size: start_meta.file_size,
+                modified: start_meta.modified,
                 error: String::new(),
             },
         );
@@ -559,6 +583,10 @@ pub(crate) fn enqueue_document_reindex(
             );
             Err(error)
         });
+        let finish_meta = {
+            let database = task_app.state::<AppDatabase>();
+            load_document_file_metadata(&document_id, &database)
+        };
         let event = match result {
             Ok(result) => DocumentIndexEventOutput {
                 document_id,
@@ -572,6 +600,8 @@ pub(crate) fn enqueue_document_reindex(
                 visual_index_status: result.visual_index_status,
                 visual_index_version: result.visual_index_version,
                 visual_index_error: result.visual_index_error,
+                file_size: finish_meta.file_size,
+                modified: finish_meta.modified,
                 error: String::new(),
             },
             Err(err) => DocumentIndexEventOutput {
@@ -586,6 +616,8 @@ pub(crate) fn enqueue_document_reindex(
                 visual_index_status: "pending".to_string(),
                 visual_index_version: 0,
                 visual_index_error: String::new(),
+                file_size: finish_meta.file_size,
+                modified: finish_meta.modified,
                 error: err,
             },
         };
@@ -998,6 +1030,10 @@ fn emit_reindex_progress_event(
     stage: &str,
     stage_label: &str,
 ) {
+    let meta = app
+        .try_state::<AppDatabase>()
+        .map(|database| try_load_document_file_metadata(document_id, &database))
+        .unwrap_or_default();
     emit_document_index_event(
         app,
         DocumentIndexEventOutput {
@@ -1012,6 +1048,8 @@ fn emit_reindex_progress_event(
             visual_index_status: "pending".to_string(),
             visual_index_version: 0,
             visual_index_error: String::new(),
+            file_size: meta.file_size,
+            modified: meta.modified,
             error: String::new(),
         },
     );

@@ -766,6 +766,24 @@ function buildScenarioAskOutcome(scenarioName, input, state) {
 }
 
 if (typeof window !== 'undefined') {
+  window.__TAURI_INTERNALS__ = {
+    invoke,
+    transformCallback,
+    unregisterCallback(id) {
+      callbackRegistry.delete(id)
+    },
+    convertFileSrc,
+    metadata: {
+      currentWindow: { label: 'main' },
+      currentWebview: { label: 'main' },
+    },
+  }
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+    unregisterListener(eventName, eventId) {
+      const entries = eventListeners.get(String(eventName || ''))
+      if (entries) entries.delete(eventId)
+    },
+  }
   window.__E2E_TAURI_MOCK__ = {
     emit(eventName, payload) {
       dispatchMockEvent(eventName, payload)
@@ -809,6 +827,9 @@ export async function invoke(command, args = {}) {
   }
   if (command === 'plugin:event|emit' || command === 'plugin:event|emit_to') {
     dispatchMockEvent(String(args?.event || ''), args?.payload)
+    return null
+  }
+  if (command.startsWith('plugin:window|')) {
     return null
   }
 
