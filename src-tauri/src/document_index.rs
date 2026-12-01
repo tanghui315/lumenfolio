@@ -742,9 +742,7 @@ fn run_document_reindex_job(
 
         match pass_result {
             Ok(result) => {
-                if rerun < MAX_INDEX_RERUNS
-                    && finish_or_rerun_text_index_job(document_id, database)?
-                {
+                if finish_or_rerun_text_index_job(document_id, database, rerun < MAX_INDEX_RERUNS)? {
                     continue;
                 }
                 return Ok(result);
@@ -1682,12 +1680,16 @@ fn mark_text_index_job_running(document_id: &str, database: &AppDatabase) -> Res
 }
 
 /// Atomically check whether `queue_text_index_job` marked `needs_rerun = 1`
-/// while this reindex pass was running. If so, clears `needs_rerun = 0` and
-/// keeps `status = 'running'`, returning `Ok(true)` so the worker loops.
-/// Otherwise finalizes `status = 'succeeded'` and returns `Ok(false)`.
+/// while this reindex pass was running. When `allow_rerun` is true and
+/// `needs_rerun != 0`, clears `needs_rerun = 0` and keeps `status = 'running'`,
+/// returning `Ok(true)` so the worker loops. Otherwise (including when the
+/// rerun cap is reached) finalizes `status = 'succeeded'` and clears
+/// `needs_rerun = 0`, returning `Ok(false)` so the job always reaches a
+/// terminal state.
 fn finish_or_rerun_text_index_job(
     document_id: &str,
     database: &AppDatabase,
+    allow_rerun: bool,
 ) -> Result<bool, String> {
     let mut conn = database
         .conn
@@ -1708,7 +1710,7 @@ fn finish_or_rerun_text_index_job(
         .map_err(|err| format!("Failed to inspect text index rerun flag: {err}"))?
         .unwrap_or(0)
         != 0;
-    if needs_rerun {
+    if allow_rerun && needs_rerun {
         tx.execute(
             "UPDATE document_index_jobs
              SET needs_rerun = 0,
@@ -1720,6 +1722,11 @@ fn finish_or_rerun_text_index_job(
         tx.commit()
             .map_err(|err| format!("Failed to commit text index rerun reset: {err}"))?;
         return Ok(true);
+    }
+    if needs_rerun && !allow_rerun {
+        log::warn!(
+            "document_index reached MAX_INDEX_RERUNS ({MAX_INDEX_RERUNS}) for {document_id}; finalizing terminal state"
+        );
     }
     tx.execute(
         "UPDATE document_index_jobs
@@ -2549,7 +2556,7 @@ mod tests {
         }
 
         // First finalize observes needs_rerun == 1, clears it, stays running, and requests loop.
-        assert!(finish_or_rerun_text_index_job("doc", &database).expect("first finalize"));
+        assert!(finish_or_rerun_text_index_job("doc", &database, true).expect("first finalize"));
         {
             let conn = database.conn.lock().expect("lock");
             let (status, needs_rerun): (String, i64) = conn
@@ -2567,7 +2574,7 @@ mod tests {
 
         // Second pass runs and finishes with no further needs_rerun -> finalizes succeeded.
         mark_text_index_job_running("doc", &database).expect("mark running pass 2");
-        assert!(!finish_or_rerun_text_index_job("doc", &database).expect("second finalize"));
+        assert!(!finish_or_rerun_text_index_job("doc", &database, true).expect("second finalize"));
         {
             let conn = database.conn.lock().expect("lock");
             let (status, needs_rerun, attempts): (String, i64, i64) = conn
@@ -2582,6 +2589,26 @@ mod tests {
             assert_eq!(status, "succeeded");
             assert_eq!(needs_rerun, 0);
             assert_eq!(attempts, 2);
+        }
+
+        // At MAX_INDEX_RERUNS (allow_rerun = false), even if needs_rerun == 1,
+        // the job still reaches a terminal 'succeeded' state with needs_rerun = 0.
+        mark_text_index_job_running("doc", &database).expect("mark running pass 3");
+        assert!(!queue_text_index_job("doc", &database).expect("queue rerun"));
+        assert!(!finish_or_rerun_text_index_job("doc", &database, false).expect("cap finalize"));
+        {
+            let conn = database.conn.lock().expect("lock");
+            let (status, needs_rerun): (String, i64) = conn
+                .query_row(
+                    "SELECT status, needs_rerun
+                     FROM document_index_jobs
+                     WHERE document_id = 'doc' AND job_type = ?1",
+                    params![TEXT_INDEX_JOB_TYPE],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("capped terminal job state");
+            assert_eq!(status, "succeeded");
+            assert_eq!(needs_rerun, 0);
         }
     }
 
