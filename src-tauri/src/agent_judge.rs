@@ -338,6 +338,7 @@ pub(crate) async fn improve_retrieval_with_llm_judge(
             // Web tools are scoped to the unified-loop / local-agent paths, not the
             // M3/M4 judge-driven retrieval.
             web_enabled: false,
+            proposals_enabled: false,
             max_quote_chars: agent_run.retrieval_run.context_budget.max_quote_chars,
         };
         if !runtime::rag::is_registered_rag_tool_for_capabilities(&call.tool, rag_capabilities) {
@@ -1370,6 +1371,7 @@ fn maybe_open_table_page_fallback(
                     .iter()
                     .any(|capability| capability == "vision"),
                 web_enabled: false,
+                proposals_enabled: false,
                 max_quote_chars: agent_run.retrieval_run.context_budget.max_quote_chars,
             },
         )

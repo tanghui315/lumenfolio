@@ -5,6 +5,7 @@
 //! preview's job (docx/xlsx), not this extractor. Returns `(text, role)` blocks
 //! in document order, matching the shape the text index path expects.
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 
@@ -530,29 +531,36 @@ fn extract_xlsx(path: &Path) -> Result<Vec<ExtractedBlock>, String> {
         calamine::open_workbook(path).map_err(|err| format!("Failed to open xlsx: {err}"))?;
     let mut blocks = Vec::new();
     for name in workbook.sheet_names().to_vec() {
-        let Ok(range) = workbook.worksheet_range(&name) else {
+        let value_range = workbook.worksheet_range(&name).ok();
+        let formula_range = workbook.worksheet_formula(&name).ok();
+        if value_range.is_none() && formula_range.is_none() {
             continue;
-        };
-        let (height, width) = (range.height(), range.width());
+        }
+        let sheet = SheetDataView::new(value_range.as_ref(), formula_range.as_ref());
+        let (height, width) = sheet.dimensions();
         blocks.push(ExtractedBlock::new(
             format!("Sheet: {name} ({height} rows × {width} cols)"),
             "heading",
             0,
         ));
-        if width == 0 {
+        if width == 0 || height == 0 {
             continue;
         }
-        // The first row carrying any value is the header; its labels key the data
-        // rows below. A pure title row above the header degrades gracefully (the
-        // full grid is available via read_sheet).
-        let (start_row, _) = range.start().unwrap_or((0, 0));
+        let Some((min_row, max_row, min_col, max_col)) = sheet.bounds else {
+            continue;
+        };
+        // The first row carrying any value (or uncached formula) is the header; its
+        // labels key the data rows below. A pure title row above the header degrades
+        // gracefully (the full grid is available via read_sheet).
         let mut header: Vec<String> = Vec::new();
         let mut header_seen = false;
-        for (offset, row) in range.rows().enumerate() {
-            // Real 1-based worksheet row, honoring a used range that starts below A1.
-            let row_no = start_row as usize + offset + 1;
+        for abs_row in min_row..=max_row {
+            if !sheet.row_has_content(abs_row) {
+                continue;
+            }
+            let row_no = abs_row as usize + 1;
+            let cells = sheet.row_display_values(abs_row, min_col, max_col);
             if !header_seen {
-                let cells: Vec<String> = row.iter().map(cell_to_string).collect();
                 if cells.iter().any(|cell| !cell.is_empty()) {
                     let labels: Vec<&str> = cells
                         .iter()
@@ -569,7 +577,7 @@ fn extract_xlsx(path: &Path) -> Result<Vec<ExtractedBlock>, String> {
                 }
                 continue;
             }
-            if let Some(record) = xlsx_record(&header, row) {
+            if let Some(record) = xlsx_record_strings(&header, &cells) {
                 // Lead with an Excel-style `Sheet!row` reference. It lets the model
                 // cite a row precisely, and it is what the viewer parses back out of
                 // a citation to scroll to and highlight that row — the indexed text
@@ -580,25 +588,142 @@ fn extract_xlsx(path: &Path) -> Result<Vec<ExtractedBlock>, String> {
         }
         // One block of formulas per sheet, so "how is the total computed?" is
         // retrievable (the value rows only carry results). Capped to stay a chunk.
-        if let Ok(formula_range) = workbook.worksheet_formula(&name) {
-            let formulas = collect_formulas(&formula_range);
-            if !formulas.is_empty() {
-                const MAX_FORMULAS: usize = 50;
-                let shown: Vec<String> = formulas
-                    .iter()
-                    .take(MAX_FORMULAS)
-                    .map(|(address, formula)| format!("{address}: {formula}"))
-                    .collect();
-                let mut text = format!("Formulas in {name} — {}", shown.join(" | "));
-                let extra = formulas.len().saturating_sub(MAX_FORMULAS);
-                if extra > 0 {
-                    text.push_str(&format!(" | (+{extra} more)"));
-                }
-                blocks.push(ExtractedBlock::new(text, "body", 0));
+        let formulas = sheet.formulas();
+        if !formulas.is_empty() {
+            const MAX_FORMULAS: usize = 50;
+            let shown: Vec<String> = formulas
+                .iter()
+                .take(MAX_FORMULAS)
+                .map(|(_, address, formula)| format!("{address}: {formula}"))
+                .collect();
+            let mut text = format!("Formulas in {name} — {}", shown.join(" | "));
+            let extra = formulas.len().saturating_sub(MAX_FORMULAS);
+            if extra > 0 {
+                text.push_str(&format!(" | (+{extra} more)"));
             }
+            blocks.push(ExtractedBlock::new(text, "body", 0));
         }
     }
     Ok(blocks)
+}
+
+/// Union view of a worksheet's cached values (`worksheet_range`) and formulas
+/// (`worksheet_formula`), indexed by 0-based absolute `(row, col)` so independent
+/// `start()` offsets never misalign cells or drop uncached formulas.
+struct SheetDataView<'a> {
+    value_range: Option<&'a calamine::Range<Data>>,
+    value_bounds: Option<(u32, u32, u32, u32)>,
+    formula_map: BTreeMap<(u32, u32), String>,
+    bounds: Option<(u32, u32, u32, u32)>,
+}
+
+impl<'a> SheetDataView<'a> {
+    fn new(
+        value_range: Option<&'a calamine::Range<Data>>,
+        formula_range: Option<&'a calamine::Range<String>>,
+    ) -> Self {
+        let formula_map = formula_range
+            .map(collect_formula_map)
+            .unwrap_or_default();
+        let value_bounds = value_range.and_then(|vr| {
+            if vr.height() == 0 || vr.width() == 0 {
+                return None;
+            }
+            let (sr, sc) = vr.start()?;
+            Some((
+                sr,
+                sr + vr.height() as u32 - 1,
+                sc,
+                sc + vr.width() as u32 - 1,
+            ))
+        });
+        let formula_bounds = if formula_map.is_empty() {
+            None
+        } else {
+            let min_r = formula_map.keys().map(|(r, _)| *r).min().unwrap_or(0);
+            let max_r = formula_map.keys().map(|(r, _)| *r).max().unwrap_or(0);
+            let min_c = formula_map.keys().map(|(_, c)| *c).min().unwrap_or(0);
+            let max_c = formula_map.keys().map(|(_, c)| *c).max().unwrap_or(0);
+            Some((min_r, max_r, min_c, max_c))
+        };
+        let bounds = match (value_bounds, formula_bounds) {
+            (Some((vr0, vr1, vc0, vc1)), Some((fr0, fr1, fc0, fc1))) => {
+                Some((vr0.min(fr0), vr1.max(fr1), vc0.min(fc0), vc1.max(fc1)))
+            }
+            (Some(b), None) | (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        Self {
+            value_range,
+            value_bounds,
+            formula_map,
+            bounds,
+        }
+    }
+
+    fn dimensions(&self) -> (usize, usize) {
+        match self.bounds {
+            Some((min_row, max_row, min_col, max_col)) => (
+                (max_row - min_row + 1) as usize,
+                (max_col - min_col + 1) as usize,
+            ),
+            None => (0, 0),
+        }
+    }
+
+    fn row_has_content(&self, abs_row: u32) -> bool {
+        let in_value_rows = self
+            .value_bounds
+            .is_some_and(|(vr0, vr1, _, _)| abs_row >= vr0 && abs_row <= vr1);
+        if in_value_rows {
+            return true;
+        }
+        self.formula_map
+            .range((abs_row, 0)..=(abs_row, u32::MAX))
+            .next()
+            .is_some()
+    }
+
+    fn cell_display(&self, abs_row: u32, abs_col: u32) -> String {
+        let value_cell = self.value_range.and_then(|vr| {
+            let (vr0, vc0) = vr.start()?;
+            if abs_row < vr0 || abs_col < vc0 {
+                return None;
+            }
+            let rel_r = (abs_row - vr0) as usize;
+            let rel_c = (abs_col - vc0) as usize;
+            if rel_r < vr.height() && rel_c < vr.width() {
+                vr.get((rel_r, rel_c))
+            } else {
+                None
+            }
+        });
+        match value_cell {
+            None | Some(Data::Empty) => self
+                .formula_map
+                .get(&(abs_row, abs_col))
+                .cloned()
+                .unwrap_or_default(),
+            Some(cell) => cell_to_string(cell),
+        }
+    }
+
+    fn row_display_values(&self, abs_row: u32, min_col: u32, max_col: u32) -> Vec<String> {
+        (min_col..=max_col)
+            .map(|abs_col| self.cell_display(abs_row, abs_col))
+            .collect()
+    }
+
+    /// `(abs_row_0based, a1_address, formula_with_equals)` sorted by row then col.
+    fn formulas(&self) -> Vec<(u32, String, String)> {
+        self.formula_map
+            .iter()
+            .map(|((abs_row, abs_col), formula)| {
+                let address = format!("{}{}", column_letter(*abs_col), *abs_row as usize + 1);
+                (*abs_row, address, formula.clone())
+            })
+            .collect()
+    }
 }
 
 /// One data row → a header-keyed record ("Region: West | Revenue: 3140"), or None
@@ -606,18 +731,23 @@ fn extract_xlsx(path: &Path) -> Result<Vec<ExtractedBlock>, String> {
 /// at the same index, so an empty cell in the middle can't shift the values right
 /// of it into the wrong column (the bug in the drop-empties approach). Returns
 /// None for an all-empty row.
+#[cfg_attr(not(test), allow(dead_code))]
 fn xlsx_record(header: &[String], row: &[Data]) -> Option<String> {
+    let cells: Vec<String> = row.iter().map(cell_to_string).collect();
+    xlsx_record_strings(header, &cells)
+}
+
+fn xlsx_record_strings(header: &[String], row: &[String]) -> Option<String> {
     let record: Vec<String> = row
         .iter()
         .enumerate()
-        .filter_map(|(col, cell)| {
-            let value = cell_to_string(cell);
+        .filter_map(|(col, value)| {
             if value.is_empty() {
                 return None;
             }
             match header.get(col).map(String::as_str).filter(|h| !h.is_empty()) {
                 Some(key) => Some(format!("{key}: {value}")),
-                None => Some(value),
+                None => Some(value.clone()),
             }
         })
         .collect();
@@ -641,44 +771,56 @@ fn column_letter(index: u32) -> String {
     label
 }
 
-/// The non-empty formulas of a sheet as `(A1 address, formula)` pairs, e.g.
-/// ("B7", "=SUM(B2:B6)"). calamine stores the formula body without the leading
-/// `=`, so we add it. The value grid shows only computed results; this exposes
-/// the logic behind them.
-fn collect_formulas(formulas: &calamine::Range<String>) -> Vec<(String, String)> {
-    let (start_row, start_col) = formulas.start().unwrap_or((0, 0));
-    let mut out = Vec::new();
+fn collect_formula_map(formulas: &calamine::Range<String>) -> BTreeMap<(u32, u32), String> {
+    let mut out = BTreeMap::new();
+    let Some((start_row, start_col)) = formulas.start() else {
+        return out;
+    };
     for (r, row) in formulas.rows().enumerate() {
         for (c, cell) in row.iter().enumerate() {
             let body = cell.trim();
             if body.is_empty() {
                 continue;
             }
-            let address = format!(
-                "{}{}",
-                column_letter(start_col + c as u32),
-                start_row as usize + r + 1
-            );
             let formula = if body.starts_with('=') {
                 body.to_string()
             } else {
                 format!("={body}")
             };
-            out.push((address, formula));
+            out.insert((start_row + r as u32, start_col + c as u32), formula);
         }
     }
     out
 }
 
+/// The non-empty formulas of a sheet as `(A1 address, formula)` pairs, e.g.
+/// ("B7", "=SUM(B2:B6)"). calamine stores the formula body without the leading
+/// `=`, so we add it. The value grid shows only computed results; this exposes
+/// the logic behind them.
+#[cfg_attr(not(test), allow(dead_code))]
+fn collect_formulas(formulas: &calamine::Range<String>) -> Vec<(String, String)> {
+    collect_formula_map(formulas)
+        .into_iter()
+        .map(|((abs_row, abs_col), formula)| {
+            (
+                format!("{}{}", column_letter(abs_col), abs_row as usize + 1),
+                formula,
+            )
+        })
+        .collect()
+}
+
 /// Render a spreadsheet as A1-addressable Markdown tables for the `read_sheet`
 /// tool: a `#` row-number column plus one column per letter, so the agent can
 /// cite "B7". `sheet_filter` selects one sheet by name (case-insensitive); None
-/// renders all. Capped at `max_cells` total so a huge workbook can't blow the
-/// context — truncation is stated in the text.
+/// renders all. Optional `start_row` (1-based) and `max_rows` paginate large sheets;
+/// `max_cells` caps total cells rendered.
 pub(crate) fn read_xlsx_markdown(
     path: &Path,
     sheet_filter: Option<&str>,
     max_cells: usize,
+    start_row: Option<usize>,
+    max_rows: Option<usize>,
 ) -> Result<String, String> {
     let mut workbook: calamine::Xlsx<_> =
         calamine::open_workbook(path).map_err(|err| format!("Failed to open xlsx: {err}"))?;
@@ -700,22 +842,41 @@ pub(crate) fn read_xlsx_markdown(
         ));
     }
 
+    let is_paginated = start_row.is_some() || max_rows.is_some();
+    let requested_start_0 = start_row.map(|row| row.saturating_sub(1) as u32);
+    let row_limit = max_rows.map(|limit| limit.max(1)).unwrap_or(usize::MAX);
+
     let mut out = String::new();
     let mut cells_used = 0usize;
     for name in names {
-        let Ok(range) = workbook.worksheet_range(&name) else {
-            continue;
-        };
-        let (height, width) = (range.height(), range.width());
-        out.push_str(&format!("### Sheet: {name} ({height} rows × {width} cols)\n\n"));
-        if width == 0 || height == 0 {
-            out.push_str("_(empty)_\n\n");
+        let value_range = workbook.worksheet_range(&name).ok();
+        let formula_range = workbook.worksheet_formula(&name).ok();
+        if value_range.is_none() && formula_range.is_none() {
             continue;
         }
-        let (start_row, start_col) = range.start().unwrap_or((0, 0));
+        let sheet = SheetDataView::new(value_range.as_ref(), formula_range.as_ref());
+        let (height, width) = sheet.dimensions();
+        out.push_str(&format!("### Sheet: {name} ({height} rows × {width} cols)\n\n"));
+        let Some((min_row, max_row, min_col, max_col)) = sheet.bounds else {
+            out.push_str("_(empty)_\n\n");
+            continue;
+        };
+        let window_start_row = match requested_start_0 {
+            Some(sr) => min_row.max(sr),
+            None => min_row,
+        };
+        if window_start_row > max_row {
+            out.push_str(&format!(
+                "_[no rows at or after row {}; sheet spans rows {}–{}]_\n\n",
+                window_start_row as usize + 1,
+                min_row as usize + 1,
+                max_row as usize + 1,
+            ));
+            continue;
+        }
         out.push_str("| # |");
-        for col in 0..width as u32 {
-            out.push_str(&format!(" {} |", column_letter(start_col + col)));
+        for abs_col in min_col..=max_col {
+            out.push_str(&format!(" {} |", column_letter(abs_col)));
         }
         out.push('\n');
         out.push_str("|---|");
@@ -723,37 +884,69 @@ pub(crate) fn read_xlsx_markdown(
             out.push_str("---|");
         }
         out.push('\n');
-        for (index, row) in range.rows().enumerate() {
-            if cells_used + width > max_cells {
+        let mut rows_emitted = 0usize;
+        let mut last_emitted_row: Option<u32> = None;
+        for abs_row in window_start_row..=max_row {
+            if rows_emitted >= row_limit {
                 out.push_str(&format!(
-                    "\n_[truncated: {height} rows total; showing the first {index}]_\n"
+                    "\n_[showing rows {}–{} of {}–{}; pass startRow={} for more]_\n",
+                    window_start_row as usize + 1,
+                    last_emitted_row.unwrap_or(window_start_row) as usize + 1,
+                    min_row as usize + 1,
+                    max_row as usize + 1,
+                    abs_row as usize + 1,
                 ));
                 break;
             }
-            out.push_str(&format!("| {} |", start_row as usize + index + 1));
-            for cell in row {
-                let value = cell_to_string(cell).replace('|', "\\|").replace('\n', " ");
+            if cells_used + width > max_cells {
+                out.push_str(&format!(
+                    "\n_[truncated: {height} rows total; showing rows {}–{}; pass startRow={} for more]_\n",
+                    window_start_row as usize + 1,
+                    last_emitted_row.map(|r| r as usize + 1).unwrap_or(window_start_row as usize),
+                    abs_row as usize + 1,
+                ));
+                break;
+            }
+            out.push_str(&format!("| {} |", abs_row as usize + 1));
+            for abs_col in min_col..=max_col {
+                let value = sheet
+                    .cell_display(abs_row, abs_col)
+                    .replace('|', "\\|")
+                    .replace('\n', " ");
                 out.push_str(&format!(" {value} |"));
             }
             out.push('\n');
+            rows_emitted += 1;
+            last_emitted_row = Some(abs_row);
             cells_used += width;
         }
         out.push('\n');
         // The grid shows computed values; list the formulas behind them with their
         // A1 addresses so the model can explain or verify a number.
-        if let Ok(formula_range) = workbook.worksheet_formula(&name) {
-            let formulas = collect_formulas(&formula_range);
-            if !formulas.is_empty() {
-                const MAX_FORMULAS: usize = 200;
-                out.push_str("**Formulas**\n\n");
-                for (address, formula) in formulas.iter().take(MAX_FORMULAS) {
-                    out.push_str(&format!("- {address}: {formula}\n"));
+        let formulas: Vec<(String, String)> = sheet
+            .formulas()
+            .into_iter()
+            .filter(|(abs_row, _, _)| {
+                if !is_paginated {
+                    true
+                } else if let Some(end_row) = last_emitted_row {
+                    *abs_row >= window_start_row && *abs_row <= end_row
+                } else {
+                    false
                 }
-                if formulas.len() > MAX_FORMULAS {
-                    out.push_str(&format!("- _(+{} more)_\n", formulas.len() - MAX_FORMULAS));
-                }
-                out.push('\n');
+            })
+            .map(|(_, addr, formula)| (addr, formula))
+            .collect();
+        if !formulas.is_empty() {
+            const MAX_FORMULAS: usize = 200;
+            out.push_str("**Formulas**\n\n");
+            for (address, formula) in formulas.iter().take(MAX_FORMULAS) {
+                out.push_str(&format!("- {address}: {formula}\n"));
             }
+            if formulas.len() > MAX_FORMULAS {
+                out.push_str(&format!("- _(+{} more)_\n", formulas.len() - MAX_FORMULAS));
+            }
+            out.push('\n');
         }
     }
     Ok(out)
@@ -1088,5 +1281,146 @@ mod tests {
         let xml = r#"<p:sld xmlns:a="x"><a:p><a:r><a:t>Hello </a:t></a:r><a:r><a:t>world</a:t></a:r></a:p><a:p><a:t>Second</a:t></a:p></p:sld>"#;
         let paragraphs = parse_pptx_slide(xml).expect("parse");
         assert_eq!(paragraphs, vec!["Hello world".to_string(), "Second".to_string()]);
+    }
+
+    fn write_minimal_xlsx(path: &Path, sheet_xml: &str) {
+        let file = std::fs::File::create(path).expect("create xlsx");
+        let mut writer = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        let mut put = |name: &str, body: &str| {
+            writer.start_file(name, opts).expect("entry");
+            writer.write_all(body.as_bytes()).expect("write");
+        };
+        put(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"#,
+        );
+        put(
+            "_rels/.rels",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#,
+        );
+        put(
+            "xl/workbook.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="Data" sheetId="1" r:id="rId1"/>
+  </sheets>
+</workbook>"#,
+        );
+        put(
+            "xl/_rels/workbook.xml.rels",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#,
+        );
+        put("xl/worksheets/sheet1.xml", sheet_xml);
+        writer.finish().expect("finish xlsx");
+    }
+
+    #[test]
+    fn sheet_data_view_aligns_mismatched_offsets_and_falls_back_to_uncached_formulas() {
+        // Value range starts at B3 (1-based row 3, col 2 = 0-based (2, 1))
+        let values = calamine::Range::from_sparse(vec![
+            calamine::Cell::new((2, 1), Data::String("Region".to_string())),
+            calamine::Cell::new((2, 2), Data::String("Qty".to_string())),
+            calamine::Cell::new((3, 1), Data::String("West".to_string())),
+            calamine::Cell::new((3, 2), Data::Float(5.0)),
+            calamine::Cell::new((3, 3), Data::Empty), // uncached formula slot inside value cols
+        ]);
+        // Formula range starts at A1 (0-based (0, 0)), extending to D4 (0-based (3, 3))
+        let formulas = calamine::Range::from_sparse(vec![
+            calamine::Cell::new((0, 0), "1+1".to_string()),
+            calamine::Cell::new((3, 3), "C4*10".to_string()),
+        ]);
+        let view = SheetDataView::new(Some(&values), Some(&formulas));
+        assert_eq!(view.bounds, Some((0, 3, 0, 3)));
+        assert_eq!(view.dimensions(), (4, 4));
+        assert_eq!(view.cell_display(0, 0), "=1+1");
+        assert_eq!(view.cell_display(2, 1), "Region");
+        assert_eq!(view.cell_display(3, 1), "West");
+        assert_eq!(view.cell_display(3, 2), "5");
+        assert_eq!(view.cell_display(3, 3), "=C4*10");
+    }
+
+    #[test]
+    fn extract_xlsx_and_read_xlsx_markdown_handle_uncached_formulas_and_pagination() {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "lumenfolio-xlsx-formula-{}-{suffix}.xlsx",
+            std::process::id()
+        ));
+        // Row 1 is empty; values start at B2 (Region, Qty) and B3 (West, 5);
+        // C2="Total", D2="Note"; D3 has an uncached formula outside value cols;
+        // C4 has a formula outside value rows.
+        let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="2">
+      <c r="B2" t="inlineStr"><is><t>Region</t></is></c>
+      <c r="C2" t="inlineStr"><is><t>Qty</t></is></c>
+      <c r="D2" t="inlineStr"><is><t>Total</t></is></c>
+    </row>
+    <row r="3">
+      <c r="B3" t="inlineStr"><is><t>West</t></is></c>
+      <c r="C3"><v>5</v></c>
+      <c r="D3"><f>C3*10</f></c>
+    </row>
+    <row r="4">
+      <c r="B4" t="inlineStr"><is><t>East</t></is></c>
+      <c r="C4"><v>3</v></c>
+      <c r="D4"><f>C4*10</f><v>30</v></c>
+    </row>
+    <row r="5">
+      <c r="C5"><f>SUM(C3:C4)</f></c>
+    </row>
+  </sheetData>
+</worksheet>"#;
+        write_minimal_xlsx(&path, sheet_xml);
+
+        let blocks = extract_office_blocks(&path, "xlsx").expect("extract xlsx");
+        let joined = blocks
+            .iter()
+            .map(|b| b.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("Data!3 · Region: West | Qty: 5 | Total: =C3*10"), "{joined}");
+        assert!(joined.contains("Data!4 · Region: East | Qty: 3 | Total: 30"), "{joined}");
+        assert!(joined.contains("Data!5 · Qty: =SUM(C3:C4)"), "{joined}");
+        assert!(joined.contains("D3: =C3*10"), "{joined}");
+        assert!(joined.contains("C5: =SUM(C3:C4)"), "{joined}");
+
+        let full_md = read_xlsx_markdown(&path, Some("data"), 6000, None, None).expect("full md");
+        assert!(full_md.contains("| 3 | West | 5 | =C3*10 |"), "{full_md}");
+        assert!(full_md.contains("| 4 | East | 3 | 30 |"), "{full_md}");
+        assert!(full_md.contains("| 5 |  | =SUM(C3:C4) |  |"), "{full_md}");
+
+        // Paginated read: rows 3..4 only.
+        let page_md =
+            read_xlsx_markdown(&path, Some("Data"), 6000, Some(3), Some(2)).expect("page md");
+        assert!(page_md.contains("| 3 | West | 5 | =C3*10 |"), "{page_md}");
+        assert!(page_md.contains("| 4 | East | 3 | 30 |"), "{page_md}");
+        assert!(!page_md.contains("\n| 2 |"), "{page_md}");
+        assert!(!page_md.contains("\n| 5 |"), "{page_md}");
+        assert!(page_md.contains("startRow=5"), "{page_md}");
+        // Page-scoped formula list includes D3/D4, excludes C5.
+        assert!(page_md.contains("- D3: =C3*10"), "{page_md}");
+        assert!(!page_md.contains("- C5: =SUM(C3:C4)"), "{page_md}");
+
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -188,6 +188,10 @@ pub struct RagToolCapabilities {
     pub vision_enabled: bool,
     /// Whether the chat's "联网" toggle is on — gates the web_search/web_fetch tools.
     pub web_enabled: bool,
+    /// Whether write-proposal tools (`propose_*`) are exposed and runnable.
+    /// Must remain `false` for read-only MCP / M4 judge paths; enabled ONLY in
+    /// the unified native tool-calling loop (`llm/agent_loop.rs`).
+    pub proposals_enabled: bool,
     pub max_quote_chars: usize,
 }
 
@@ -196,9 +200,121 @@ impl Default for RagToolCapabilities {
         Self {
             vision_enabled: false,
             web_enabled: false,
+            proposals_enabled: false,
             max_quote_chars: default_citation_quote_chars(),
         }
     }
+}
+
+/// Paragraph snapshot returned by `office_edit::extract_docx_paragraphs_for_edit`
+/// for the `read_docx_paragraphs` RAG tool.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocxParagraphItem {
+    /// 1-based paragraph index in `word/document.xml`.
+    pub index: usize,
+    pub role: String,
+    pub text: String,
+    pub editable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Resolved spreadsheet patch operation returned by `office_edit::preview_xlsx_patches_at_path`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedSheetPatchOp {
+    pub op: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_row: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct XlsxPatchPreviewResult {
+    pub expected_modified: u64,
+    pub resolved_ops: Vec<ResolvedSheetPatchOp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocxPatchRequest {
+    pub paragraph_index: usize,
+    pub old_text: String,
+    pub new_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ValidatedDocxPatch {
+    pub paragraph_index: usize,
+    pub role: String,
+    pub old_text: String,
+    pub new_text: String,
+    pub before_text: String,
+    pub after_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocxPatchValidationResult {
+    pub expected_modified: u64,
+    pub patches: Vec<ValidatedDocxPatch>,
+}
+
+/// Adapter bridge decoupling `runtime::rag` from `office_edit` so Wave 2 `lib.rs`
+/// startup can plug in the real `umya-spreadsheet` / `zip+quick-xml` implementation
+/// while keeping `runtime::rag` unit-testable in isolation.
+pub trait OfficeToolAdapter: Send + Sync {
+    fn read_docx_paragraphs(&self, path: &std::path::Path) -> Result<Vec<DocxParagraphItem>, String>;
+
+    fn preview_xlsx_patches(
+        &self,
+        path: &std::path::Path,
+        ops: &[serde_json::Value],
+    ) -> Result<XlsxPatchPreviewResult, String>;
+
+    fn validate_docx_patches(
+        &self,
+        path: &std::path::Path,
+        patches: &[DocxPatchRequest],
+    ) -> Result<DocxPatchValidationResult, String>;
+}
+
+static OFFICE_TOOL_ADAPTER: std::sync::OnceLock<Box<dyn OfficeToolAdapter>> =
+    std::sync::OnceLock::new();
+
+#[allow(dead_code)]
+pub fn register_office_tool_adapter(adapter: Box<dyn OfficeToolAdapter>) -> Result<(), String> {
+    OFFICE_TOOL_ADAPTER
+        .set(adapter)
+        .map_err(|_| "Office tool adapter already registered".to_string())
+}
+
+fn registered_office_tool_adapter() -> Option<&'static dyn OfficeToolAdapter> {
+    OFFICE_TOOL_ADAPTER.get().map(|boxed| boxed.as_ref())
 }
 
 #[cfg(test)]
@@ -331,6 +447,8 @@ fn citation_source_rank(source: &str) -> u8 {
         "open_table_context" => 74,
         "table_fact" => 70,
         "table_anchor" => 65,
+        "sheet_source" => 65,
+        "docx_paragraph" => 65,
         "analyze_visual" => 70,
         "analyze_page" => 70,
         "open_visual" => 65,
@@ -340,6 +458,8 @@ fn citation_source_rank(source: &str) -> u8 {
         "open_section" => 40,
         "open_pages" => 30,
         "fts" => 20,
+        "office_proposal" => 15,
+        "note_edit_proposal" => 15,
         "client-context" => 10,
         _ => 0,
     }
@@ -424,6 +544,10 @@ enum RagToolName {
     ReadNoteSource,
     ProposeNoteEdit,
     ReadSheet,
+    ReadDocxParagraphs,
+    ProposeSheetEdit,
+    ProposeDocxEdit,
+    ProposeOfficeDeliverable,
     WebSearch,
     WebFetch,
 }
@@ -476,16 +600,20 @@ impl RagToolName {
             Self::ReadNoteSource => "read_note_source",
             Self::ProposeNoteEdit => "propose_note_edit",
             Self::ReadSheet => "read_sheet",
+            Self::ReadDocxParagraphs => "read_docx_paragraphs",
+            Self::ProposeSheetEdit => "propose_sheet_edit",
+            Self::ProposeDocxEdit => "propose_docx_edit",
+            Self::ProposeOfficeDeliverable => "propose_office_deliverable",
             Self::WebSearch => "web_search",
             Self::WebFetch => "web_fetch",
         }
     }
 }
 
-pub fn rag_tool_specs_for_capabilities(
-    vision_enabled: bool,
-    web_enabled: bool,
-) -> Vec<RagToolSpec> {
+pub fn rag_tool_specs_for_capabilities(capabilities: RagToolCapabilities) -> Vec<RagToolSpec> {
+    let vision_enabled = capabilities.vision_enabled;
+    let web_enabled = capabilities.web_enabled;
+    let proposals_enabled = capabilities.proposals_enabled;
     let mut specs = vec![
         RagToolSpec {
             name: "inspect_tree",
@@ -749,48 +877,136 @@ pub fn rag_tool_specs_for_capabilities(
             }
         }),
     });
-    // Editing is a *proposal*, never a write. The user is typing into the same note,
-    // so a direct body_md write would race their autosave and one side would be lost
-    // silently. Instead the proposal rides back on this tool call's args, the UI shows
-    // it, and the editor — the single writer — applies it if the user accepts.
-    specs.push(RagToolSpec {
-        name: "propose_note_edit",
-        description: "Propose a change to the current authored source. PREFER `edits`: a list of exact string replacements, which touches only what you name and leaves the rest of the note — including anything the user is typing right now — alone. Use `content` (a complete rewrite) only when the whole note genuinely changes. Call read_note_source first and copy `oldText` VERBATIM from it, including whitespace and line breaks; each oldText must match exactly once, so include surrounding lines if it would otherwise be ambiguous. Preserve [[wikilinks]]. This does NOT save: the user reviews and applies it. After calling, briefly say what you changed; do not repeat the note's text in your answer.",
-        input_schema: serde_json::json!({
-            "type": "object",
-            "properties": {
-                "edits": {
-                    "type": "array",
-                    "description": "Precise replacements, applied in order to the ORIGINAL note. Preferred over `content`.",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "oldText": { "type": "string", "description": "Exact text from the note to replace; must occur exactly once" },
-                            "newText": { "type": "string", "description": "Replacement text; empty string deletes" }
-                        },
-                        "required": ["oldText", "newText"]
-                    }
-                },
-                "content": { "type": "string", "description": "Complete new Markdown body — only for a full rewrite" },
-                "summary": { "type": "string", "description": "One short line describing the change" },
-                "documentId": { "type": "string", "description": "Source id; defaults to the focus document" }
-            }
-        }),
-    });
     // Spreadsheets index as one self-describing record per row (good for search),
     // but questions about layout, totals, or a specific cell need the aligned grid.
     // This returns it with real A1 addresses so the model can read and cite cells.
     specs.push(RagToolSpec {
         name: "read_sheet",
-        description: "Read a spreadsheet (.xlsx) as an A1-addressable Markdown grid — a '#' row-number column plus one column per letter (A, B, C…), so cell B7 is column B of row 7. Use this when the question needs the table's layout, a whole column/row, totals, or a specific cell, rather than a keyword hit from search_chunks. Pass `sheet` to pick one tab (else all are returned). Only works on .xlsx sources; PDFs and other Office files return an error.",
+        description: "Read a spreadsheet (.xlsx) as an A1-addressable Markdown grid — a '#' row-number column plus one column per letter (A, B, C…), so cell B7 is column B of row 7. Use this when the question needs the table's layout, a whole column/row, totals, or a specific cell, rather than a keyword hit from search_chunks. Pass `sheet` to pick one tab (else all are returned), and optional `startRow`/`maxRows` to paginate large sheets. Only works on .xlsx sources; PDFs and other Office files return an error.",
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {
                 "sheet": { "type": "string", "description": "Sheet/tab name to read (case-insensitive); omit to read every sheet" },
-                "documentId": { "type": "string", "description": "Source id; defaults to the focus document" }
+                "startRow": { "type": "integer", "minimum": 1, "description": "1-based starting row number for pagination (optional)" },
+                "maxRows": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Max rows to return per sheet (optional)" },
+                "documentId": { "type": "string", "description": "Source id; defaults to the focus document (required when no focus document is open)" }
             }
         }),
     });
+    specs.push(RagToolSpec {
+        name: "read_docx_paragraphs",
+        description: "Read numbered paragraphs from a Word document (.docx) with 1-based paragraph indices (`[P1]`, `[P2]`, ...), roles, and whether each paragraph is `editable` or `readonly`. Always call this before propose_docx_edit so you have exact paragraph indices and verbatim text. Only works on .docx sources; other formats return an error.",
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "startParagraph": { "type": "integer", "minimum": 1, "description": "1-based starting paragraph index (default 1)" },
+                "maxParagraphs": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum number of paragraphs to return (default 80)" },
+                "documentId": { "type": "string", "description": "Source id; defaults to the focus document (required when no focus document is open)" }
+            }
+        }),
+    });
+    if proposals_enabled {
+        specs.push(RagToolSpec {
+            name: "propose_note_edit",
+            description: "Propose a change to the current authored source. PREFER `edits`: a list of exact string replacements, which touches only what you name and leaves the rest of the note — including anything the user is typing right now — alone. Use `content` (a complete rewrite) only when the whole note genuinely changes. Call read_note_source first and copy `oldText` VERBATIM from it, including whitespace and line breaks; each oldText must match exactly once, so include surrounding lines if it would otherwise be ambiguous. Preserve [[wikilinks]]. This does NOT save: the user reviews and applies it. After calling, briefly say what you changed; do not repeat the note's text in your answer.",
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "edits": {
+                        "type": "array",
+                        "description": "Precise replacements, applied in order to the ORIGINAL note. Preferred over `content`.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "oldText": { "type": "string", "description": "Exact text from the note to replace; must occur exactly once" },
+                                "newText": { "type": "string", "description": "Replacement text; empty string deletes" }
+                            },
+                            "required": ["oldText", "newText"]
+                        }
+                    },
+                    "content": { "type": "string", "description": "Complete new Markdown body — only for a full rewrite" },
+                    "summary": { "type": "string", "description": "One short line describing the change" },
+                    "documentId": { "type": "string", "description": "Source id; defaults to the focus document" }
+                }
+            }),
+        });
+        specs.push(RagToolSpec {
+            name: "propose_sheet_edit",
+            description: "Propose structured edits to a spreadsheet (.xlsx) without writing to disk yet. Call read_sheet first so you know exact sheet names, cell coordinates, and current values/formulas. Validates operations and reads current cell values so the user can review the before/after diff and click Apply.",
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "documentId": { "type": "string", "description": "Target .xlsx document id; defaults to the focus document (required when no focus document is open)" },
+                    "summary": { "type": "string", "description": "Short summary of the proposed spreadsheet edits" },
+                    "ops": {
+                        "type": "array",
+                        "minItems": 1,
+                        "description": "Ordered spreadsheet patch operations",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "op": { "type": "string", "enum": ["set_cell", "add_sheet", "rename_sheet", "insert_rows"] },
+                                "sheet": { "type": "string", "description": "Target sheet name (set_cell, insert_rows)" },
+                                "cell": { "type": "string", "description": "A1 cell reference like B7 (set_cell)" },
+                                "value": { "type": "string", "description": "Cell value or =formula; empty string clears the cell (set_cell)" },
+                                "cachedValue": { "type": "string", "description": "Optional precomputed display value for a formula cell" },
+                                "name": { "type": "string", "description": "New sheet name (add_sheet)" },
+                                "from": { "type": "string", "description": "Existing sheet name (rename_sheet)" },
+                                "to": { "type": "string", "description": "New sheet name (rename_sheet)" },
+                                "beforeRow": { "type": "integer", "minimum": 1, "description": "1-based row index before which to insert (insert_rows)" },
+                                "count": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Number of rows to insert (insert_rows)" }
+                            },
+                            "required": ["op"]
+                        }
+                    }
+                },
+                "required": ["ops"]
+            }),
+        });
+        specs.push(RagToolSpec {
+            name: "propose_docx_edit",
+            description: "Propose safe paragraph-level edits to a Word document (.docx) without writing to disk yet. Call read_docx_paragraphs first, target ONLY paragraphs marked `editable`, and copy `oldText` verbatim from the paragraph. Readonly paragraphs (hyperlinks, drawings, tracked changes, math, mixed inline styles) fail closed and cannot be patched here.",
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "documentId": { "type": "string", "description": "Target .docx document id; defaults to the focus document (required when no focus document is open)" },
+                    "summary": { "type": "string", "description": "Short summary of the proposed Word edits" },
+                    "patches": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "paragraphIndex": { "type": "integer", "minimum": 1, "description": "1-based paragraph index from read_docx_paragraphs" },
+                                "oldText": { "type": "string", "description": "Exact text inside the editable paragraph to replace" },
+                                "newText": { "type": "string", "description": "Replacement text" }
+                            },
+                            "required": ["paragraphIndex", "oldText", "newText"]
+                        }
+                    }
+                },
+                "required": ["patches"]
+            }),
+        });
+        specs.push(RagToolSpec {
+            name: "propose_office_deliverable",
+            description: "Propose generating a new Office deliverable (.xlsx, .docx, or .pptx) grounded in gathered library/document evidence. Works both with a focus document and in library-wide chat (no focus document). Does NOT write to disk yet — validates the deliverable spec and presents an approval card where the user can edit filename, pick a collection, and click Generate & Open or Save As.",
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "format": { "type": "string", "enum": ["xlsx", "docx", "pptx"] },
+                    "suggestedTitle": { "type": "string", "description": "Suggested file title (without extension)" },
+                    "summary": { "type": "string", "description": "Brief summary of what this deliverable covers" },
+                    "targetCollectionId": { "type": "string", "description": "Optional target collection id to file the generated deliverable under" },
+                    "spec": {
+                        "type": "object",
+                        "description": "Structured deliverable specification matching `format`: xlsx requires `{ sheets: [{ name, columns, rows }], sources? }`; docx requires `{ title?, subtitle?, sections: [{ heading?, level?, paragraphs?, bullets?, table?: { columns, rows }, quote? }], references? }`; pptx requires `{ theme?: 'slate'|'ocean'|'warm', title?, subtitle?, slides: [{ layout: 'title'|'bullets'|'two-column'|'table'|'quote', title, subtitle?, bullets?, leftColumn?, rightColumn?, table?, quote?, attribution?, speakerNotes?, sourceFooter? }] }`"
+                    }
+                },
+                "required": ["format", "suggestedTitle", "spec"]
+            }),
+        });
+    }
     if web_enabled {
         specs.push(RagToolSpec {
             name: "web_search",
@@ -831,7 +1047,7 @@ pub fn is_registered_rag_tool_for_capabilities(
 }
 
 fn normalize_rag_tool_name(tool: &str, capabilities: RagToolCapabilities) -> Option<&'static str> {
-    rag_tool_specs_for_capabilities(capabilities.vision_enabled, capabilities.web_enabled)
+    rag_tool_specs_for_capabilities(capabilities)
         .into_iter()
         .find(|spec| spec.name == tool)
         .map(|spec| spec.name)
@@ -1010,21 +1226,95 @@ pub fn execute_rag_tool_call_for_capabilities(
     fallback_query: &str,
     capabilities: RagToolCapabilities,
 ) -> RagToolExecutionOutput {
-    // Multi-document routing: a tool call may name a `documentId` to search one of
-    // the user's "@-referenced" documents instead of the primary one. Honor it only
-    // when it is the primary doc or appears in the whitelist (guards against the
-    // model hallucinating an arbitrary id); otherwise fall back to the primary doc.
-    let target_document_id = args
+    execute_rag_tool_call_with_adapter(
+        conn,
+        document_id,
+        reference_document_ids,
+        tool,
+        args,
+        fallback_query,
+        capabilities,
+        registered_office_tool_adapter(),
+    )
+}
+
+fn is_structured_or_proposal_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "read_note_source"
+            | "propose_note_edit"
+            | "read_sheet"
+            | "read_docx_paragraphs"
+            | "propose_sheet_edit"
+            | "propose_docx_edit"
+            | "propose_office_deliverable"
+    )
+}
+
+fn requires_explicit_document_id_when_empty(tool: &str) -> bool {
+    matches!(
+        tool,
+        "read_note_source"
+            | "propose_note_edit"
+            | "read_sheet"
+            | "read_docx_paragraphs"
+            | "propose_sheet_edit"
+            | "propose_docx_edit"
+    )
+}
+
+pub fn execute_rag_tool_call_with_adapter(
+    conn: &Connection,
+    document_id: &str,
+    reference_document_ids: &[&str],
+    tool: &str,
+    args: &serde_json::Value,
+    fallback_query: &str,
+    capabilities: RagToolCapabilities,
+    office_adapter: Option<&dyn OfficeToolAdapter>,
+) -> RagToolExecutionOutput {
+    let trimmed_tool = tool.trim();
+    // Multi-document routing: a tool call may name a `documentId` to target one
+    // of the user's "@-referenced" / visible documents instead of the primary one.
+    // Reject any non-empty `documentId` outside `{document_id} ∪ reference_document_ids`
+    // explicitly via `tool_error_output` instead of silently falling back to the
+    // primary document.
+    let requested_document_id = args
         .get("documentId")
         .and_then(|value| value.as_str())
         .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .filter(|id| *id == document_id || reference_document_ids.contains(id))
-        .unwrap_or(document_id);
+        .filter(|id| !id.is_empty());
+    let primary_document_id = document_id.trim();
+    let target_document_id = match requested_document_id {
+        Some(requested) => {
+            let matches_primary = !primary_document_id.is_empty() && requested == primary_document_id;
+            let matches_ref = reference_document_ids.contains(&requested);
+            if matches_primary || matches_ref {
+                requested
+            } else {
+                return tool_error_output(
+                    trimmed_tool,
+                    args,
+                    &format!(
+                        "Document '{requested}' is not accessible in this session (must be the focus document or a visible/@-referenced document)."
+                    ),
+                );
+            }
+        }
+        None => primary_document_id,
+    };
+
     let registry = RagToolRegistry::new(conn, target_document_id, capabilities.max_quote_chars);
-    let normalized_tool = match normalize_rag_tool_name(tool, capabilities) {
+    let normalized_tool = match normalize_rag_tool_name(trimmed_tool, capabilities) {
         Some(tool) => tool,
         None => {
+            if is_structured_or_proposal_tool(trimmed_tool) || trimmed_tool.starts_with("propose_") {
+                return tool_error_output(
+                    trimmed_tool,
+                    args,
+                    &format!("Tool '{trimmed_tool}' is disabled in this context."),
+                );
+            }
             return fallback_search_output(
                 &registry,
                 tool,
@@ -1034,6 +1324,14 @@ pub fn execute_rag_tool_call_for_capabilities(
             );
         }
     };
+
+    if requires_explicit_document_id_when_empty(normalized_tool) && target_document_id.is_empty() {
+        return tool_error_output(
+            normalized_tool,
+            args,
+            "No focus document is open; please pass an explicit `documentId` from Workspace documents.",
+        );
+    }
 
     let execution = match normalized_tool {
         "inspect_tree" => execute_inspect_tree_tool(&registry, args, fallback_query),
@@ -1061,14 +1359,14 @@ pub fn execute_rag_tool_call_for_capabilities(
         // private chat history via a stray documentId arg. Build a primary registry.
         "recall_chat_history" => {
             let primary_registry =
-                RagToolRegistry::new(conn, document_id, capabilities.max_quote_chars);
+                RagToolRegistry::new(conn, primary_document_id, capabilities.max_quote_chars);
             execute_recall_chat_history_tool(&primary_registry, args)
         }
         // Cross-document discovery is always scoped to the PRIMARY document (its
         // relations), never a routed referenced doc.
         "query_knowledge_graph" => {
             let primary_registry =
-                RagToolRegistry::new(conn, document_id, capabilities.max_quote_chars);
+                RagToolRegistry::new(conn, primary_document_id, capabilities.max_quote_chars);
             execute_query_knowledge_graph_tool(&primary_registry, args)
         }
         // Library-wide / cross-surface tools: not scoped to any single document.
@@ -1078,6 +1376,10 @@ pub fn execute_rag_tool_call_for_capabilities(
         "read_note_source" => execute_read_note_source_tool(&registry),
         "propose_note_edit" => execute_propose_note_edit_tool(&registry, args),
         "read_sheet" => execute_read_sheet_tool(&registry, args),
+        "read_docx_paragraphs" => execute_read_docx_paragraphs_tool(&registry, args, office_adapter),
+        "propose_sheet_edit" => execute_propose_sheet_edit_tool(&registry, args, office_adapter),
+        "propose_docx_edit" => execute_propose_docx_edit_tool(&registry, args, office_adapter),
+        "propose_office_deliverable" => execute_propose_office_deliverable_tool(&registry, args),
         "web_search" => execute_web_search_tool(&registry, args, fallback_query),
         "web_fetch" => execute_web_fetch_tool(&registry, args),
         _ => execute_search_chunks_tool(&registry, args, fallback_query),
@@ -1085,7 +1387,13 @@ pub fn execute_rag_tool_call_for_capabilities(
 
     match execution {
         Ok(output) => output,
-        Err(err) => fallback_search_output(&registry, normalized_tool, args, fallback_query, &err),
+        Err(err) => {
+            if is_structured_or_proposal_tool(normalized_tool) {
+                tool_error_output(normalized_tool, args, &err)
+            } else {
+                fallback_search_output(&registry, normalized_tool, args, fallback_query, &err)
+            }
+        }
     }
 }
 
@@ -1539,6 +1847,55 @@ fn execute_read_note_source_tool(
 /// Hard cap on cells rendered for the model, so a large workbook can't blow the
 /// context budget. Truncation past this is stated in the returned text.
 const MAX_SHEET_CELLS: usize = 6_000;
+const STRUCTURED_OUTPUT_CHUNK_CHARS: usize = 550;
+
+/// Split structured Markdown/paragraph output into <= `max_chars` chunks along
+/// line boundaries so citations stay compact without dropping trailing rows or
+/// slicing mid-line.
+fn split_text_chunks_by_lines(text: &str, max_chars: usize) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let limit = max_chars.max(120);
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut current_chars = 0usize;
+
+    for line in trimmed.lines() {
+        let line_chars = line.chars().count();
+        if current.is_empty() {
+            current.push_str(line);
+            current_chars = line_chars;
+        } else if current_chars + 1 + line_chars <= limit {
+            current.push('\n');
+            current.push_str(line);
+            current_chars += 1 + line_chars;
+        } else {
+            chunks.push(std::mem::take(&mut current));
+            current.push_str(line);
+            current_chars = line_chars;
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+fn load_document_for_office_tool(
+    conn: &Connection,
+    document_id: &str,
+) -> Result<(String, String, String), String> {
+    let row: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT title, content_type, path FROM documents WHERE id = ?1",
+            params![document_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .ok();
+    row.ok_or_else(|| "Document not found".to_string())
+}
 
 /// Return an .xlsx source as an A1-addressable Markdown grid. Errors (rather than
 /// returning empty) for non-spreadsheet sources so the model routes elsewhere.
@@ -1546,20 +1903,10 @@ fn execute_read_sheet_tool(
     registry: &RagToolRegistry<'_>,
     args: &serde_json::Value,
 ) -> Result<RagToolExecutionOutput, String> {
-    let row: Option<(String, String, String)> = registry
-        .conn
-        .query_row(
-            "SELECT title, content_type, path FROM documents WHERE id = ?1",
-            params![registry.document_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .ok();
-    let Some((title, content_type, path)) = row else {
-        return Err("Document not found".to_string());
-    };
+    let (title, content_type, path) = load_document_for_office_tool(registry.conn, registry.document_id)?;
     if content_type != "xlsx" {
         return Err(format!(
-            "'{title}' is a {content_type} source, not a spreadsheet. Use read_note_source for notes or search_chunks / open_pages for PDFs and other files."
+            "'{title}' is a {content_type} source, not a spreadsheet. Use read_note_source for notes, read_docx_paragraphs for Word docs, or search_chunks / open_pages for PDFs."
         ));
     }
     let sheet = args
@@ -1567,31 +1914,782 @@ fn execute_read_sheet_tool(
         .and_then(|value| value.as_str())
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let grid = crate::office::read_xlsx_markdown(std::path::Path::new(&path), sheet, MAX_SHEET_CELLS)?;
-    let section_title = match sheet {
-        Some(name) => format!("{title} · {name}"),
-        None => format!("{title} (spreadsheet)"),
+    let start_row = optional_u32_arg(args, "startRow").map(|row| row.max(1) as usize);
+    let max_rows = optional_u32_arg(args, "maxRows").map(|rows| (rows as usize).clamp(1, 500));
+    let grid = crate::office::read_xlsx_markdown(
+        std::path::Path::new(&path),
+        sheet,
+        MAX_SHEET_CELLS,
+        start_row,
+        max_rows,
+    )?;
+    let section_title = match (sheet, start_row) {
+        (Some(name), Some(sr)) => format!("{title} · {name} (from row {sr})"),
+        (Some(name), None) => format!("{title} · {name}"),
+        (None, Some(sr)) => format!("{title} (spreadsheet from row {sr})"),
+        (None, None) => format!("{title} (spreadsheet)"),
     };
+    let start_key = start_row.unwrap_or(1);
+    let chunks = split_text_chunks_by_lines(&grid, STRUCTURED_OUTPUT_CHUNK_CHARS);
+    let citations: Vec<Citation> = chunks
+        .into_iter()
+        .enumerate()
+        .map(|(chunk_index, chunk)| Citation {
+            // Include startRow and chunk index so paginated reads never collide/overwrite.
+            id: format!(
+                "sheet-{}-{}-r{start_key}-{chunk_index}",
+                registry.document_id,
+                sheet.unwrap_or("all")
+            ),
+            label: "[sheet]".to_string(),
+            page: 0,
+            block_id: String::new(),
+            section_title: Some(section_title.clone()),
+            quote: chunk,
+            bbox_list: serde_json::json!([]),
+            document_id: registry.document_id.to_string(),
+            source: "sheet_source".to_string(),
+        })
+        .collect();
+    let count = citations.len();
+    Ok(RagToolExecutionOutput {
+        citations,
+        trace_candidates: Vec::new(),
+        tree_nodes: Vec::new(),
+        tool_call: tool_success_call(
+            RagToolName::ReadSheet,
+            serde_json::json!({
+                "documentId": registry.document_id,
+                "sheet": sheet,
+                "startRow": start_row,
+                "maxRows": max_rows,
+            }),
+            count,
+        ),
+    })
+}
+
+fn execute_read_docx_paragraphs_tool(
+    registry: &RagToolRegistry<'_>,
+    args: &serde_json::Value,
+    office_adapter: Option<&dyn OfficeToolAdapter>,
+) -> Result<RagToolExecutionOutput, String> {
+    let (title, content_type, path) = load_document_for_office_tool(registry.conn, registry.document_id)?;
+    if content_type != "docx" {
+        return Err(format!(
+            "'{title}' is a {content_type} source, not a Word document (.docx). Use read_sheet for spreadsheets or read_note_source for notes."
+        ));
+    }
+    let adapter = office_adapter.ok_or_else(|| {
+        "Office edit backend adapter is not initialized; cannot inspect .docx paragraphs.".to_string()
+    })?;
+    let paragraphs = adapter.read_docx_paragraphs(std::path::Path::new(&path))?;
+    let total = paragraphs.len();
+    let start_paragraph = optional_u32_arg(args, "startParagraph")
+        .map(|v| v.max(1) as usize)
+        .unwrap_or(1);
+    let max_paragraphs = optional_u32_arg(args, "maxParagraphs")
+        .map(|v| (v as usize).clamp(1, 200))
+        .unwrap_or(80);
+
+    let selected: Vec<&DocxParagraphItem> = paragraphs
+        .iter()
+        .filter(|p| p.index >= start_paragraph)
+        .take(max_paragraphs)
+        .collect();
+    if selected.is_empty() {
+        return Err(format!(
+            "No paragraphs at or after index {start_paragraph} in '{title}' ({total} paragraphs total)."
+        ));
+    }
+
+    let first_idx = selected.first().map(|p| p.index).unwrap_or(start_paragraph);
+    let last_idx = selected.last().map(|p| p.index).unwrap_or(first_idx);
+    let mut lines = Vec::with_capacity(selected.len() + 2);
+    lines.push(format!(
+        "### {title} (paragraphs {first_idx}–{last_idx} of {total})\n"
+    ));
+    for p in &selected {
+        let status = if p.editable {
+            "editable".to_string()
+        } else if let Some(reason) = p.reason.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+            format!("readonly: {reason}")
+        } else {
+            "readonly".to_string()
+        };
+        lines.push(format!(
+            "[P{} · {} · {}] {}",
+            p.index,
+            p.role,
+            status,
+            p.text.replace('\n', " ")
+        ));
+    }
+    if last_idx < total {
+        lines.push(format!(
+            "\n_[showing paragraphs {first_idx}–{last_idx} of {total}; pass startParagraph={} for more]_",
+            last_idx + 1
+        ));
+    }
+    let body = lines.join("\n");
+    let section_title = format!("{title} (paragraphs {first_idx}–{last_idx})");
+    let chunks = split_text_chunks_by_lines(&body, STRUCTURED_OUTPUT_CHUNK_CHARS);
+    let citations: Vec<Citation> = chunks
+        .into_iter()
+        .enumerate()
+        .map(|(chunk_idx, chunk)| Citation {
+            id: format!(
+                "docx-{}-p{start_paragraph}-{chunk_idx}",
+                registry.document_id
+            ),
+            label: "[docx]".to_string(),
+            page: 0,
+            block_id: String::new(),
+            section_title: Some(section_title.clone()),
+            quote: chunk,
+            bbox_list: serde_json::json!([]),
+            document_id: registry.document_id.to_string(),
+            source: "docx_paragraph".to_string(),
+        })
+        .collect();
+    let count = citations.len();
+    Ok(RagToolExecutionOutput {
+        citations,
+        trace_candidates: Vec::new(),
+        tree_nodes: Vec::new(),
+        tool_call: tool_success_call(
+            RagToolName::ReadDocxParagraphs,
+            serde_json::json!({
+                "documentId": registry.document_id,
+                "startParagraph": start_paragraph,
+                "maxParagraphs": max_paragraphs,
+                "totalParagraphs": total,
+            }),
+            count,
+        ),
+    })
+}
+
+fn normalize_sheet_patch_ops(raw_ops: &[serde_json::Value]) -> Result<Vec<serde_json::Value>, String> {
+    if raw_ops.is_empty() {
+        return Err("propose_sheet_edit requires a non-empty `ops` array.".to_string());
+    }
+    let mut normalized = Vec::with_capacity(raw_ops.len());
+    for (idx, item) in raw_ops.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            return Err(format!("Op {} must be a JSON object.", idx + 1));
+        };
+        let op = obj
+            .get("op")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("Op {} is missing `op`.", idx + 1))?;
+        let req_str = |key: &str| -> Result<String, String> {
+            obj.get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| format!("Op {} ({op}) requires non-empty `{key}`.", idx + 1))
+        };
+        let entry = match op.as_str() {
+            "set_cell" => {
+                let sheet = req_str("sheet")?;
+                let cell = req_str("cell")?.to_ascii_uppercase();
+                let value = match obj.get("value") {
+                    Some(serde_json::Value::String(s)) => s.clone(),
+                    Some(serde_json::Value::Number(n)) => n.to_string(),
+                    Some(serde_json::Value::Bool(b)) => b.to_string(),
+                    Some(serde_json::Value::Null) => String::new(),
+                    _ => {
+                        return Err(format!(
+                            "Op {} (set_cell) requires `value` (use \"\" to clear).",
+                            idx + 1
+                        ))
+                    }
+                };
+                let cached_value = obj
+                    .get("cachedValue")
+                    .or_else(|| obj.get("cached_value"))
+                    .and_then(|v| match v {
+                        serde_json::Value::String(s) => Some(s.clone()),
+                        serde_json::Value::Number(n) => Some(n.to_string()),
+                        serde_json::Value::Bool(b) => Some(b.to_string()),
+                        _ => None,
+                    });
+                let mut map = serde_json::Map::from_iter([
+                    ("op".to_string(), serde_json::Value::String("set_cell".to_string())),
+                    ("sheet".to_string(), serde_json::Value::String(sheet)),
+                    ("cell".to_string(), serde_json::Value::String(cell)),
+                    ("value".to_string(), serde_json::Value::String(value)),
+                ]);
+                if let Some(cv) = cached_value {
+                    map.insert("cachedValue".to_string(), serde_json::Value::String(cv));
+                }
+                serde_json::Value::Object(map)
+            }
+            "add_sheet" => {
+                let name = req_str("name")?;
+                serde_json::json!({ "op": "add_sheet", "name": name })
+            }
+            "rename_sheet" => {
+                let from = req_str("from")?;
+                let to = req_str("to")?;
+                serde_json::json!({ "op": "rename_sheet", "from": from, "to": to })
+            }
+            "insert_rows" => {
+                let sheet = req_str("sheet")?;
+                let before_row = obj
+                    .get("beforeRow")
+                    .or_else(|| obj.get("before_row"))
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|v| *v >= 1)
+                    .ok_or_else(|| format!("Op {} (insert_rows) requires positive `beforeRow`.", idx + 1))?;
+                let count = obj
+                    .get("count")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|v| (1..=1000).contains(v))
+                    .ok_or_else(|| format!("Op {} (insert_rows) requires `count` between 1 and 1000.", idx + 1))?;
+                serde_json::json!({
+                    "op": "insert_rows",
+                    "sheet": sheet,
+                    "beforeRow": before_row,
+                    "count": count,
+                })
+            }
+            other => {
+                return Err(format!(
+                    "Op {} has unsupported `op` '{other}'. Expected set_cell, add_sheet, rename_sheet, or insert_rows.",
+                    idx + 1
+                ))
+            }
+        };
+        normalized.push(entry);
+    }
+    Ok(normalized)
+}
+
+fn execute_propose_sheet_edit_tool(
+    registry: &RagToolRegistry<'_>,
+    args: &serde_json::Value,
+    office_adapter: Option<&dyn OfficeToolAdapter>,
+) -> Result<RagToolExecutionOutput, String> {
+    let (title, content_type, path) = load_document_for_office_tool(registry.conn, registry.document_id)?;
+    if content_type != "xlsx" {
+        return Err(format!(
+            "'{title}' is a {content_type} source, not a spreadsheet (.xlsx)."
+        ));
+    }
+    let raw_ops = args
+        .get("ops")
+        .and_then(|value| value.as_array())
+        .ok_or_else(|| "propose_sheet_edit requires an `ops` array.".to_string())?;
+    let canonical_ops = normalize_sheet_patch_ops(raw_ops)?;
+    let adapter = office_adapter.ok_or_else(|| {
+        "Office edit backend adapter is not initialized; cannot preview .xlsx patches.".to_string()
+    })?;
+    let preview = adapter.preview_xlsx_patches(std::path::Path::new(&path), &canonical_ops)?;
+    if preview.resolved_ops.is_empty() {
+        return Err("propose_sheet_edit produced no resolved operations.".to_string());
+    }
+    let summary = string_arg(args, "summary").unwrap_or_default().to_string();
+    let op_count = preview.resolved_ops.len();
     let citation = Citation {
-        // Keyed by document + sheet so repeated calls in one turn dedupe.
-        id: format!("sheet-{}-{}", registry.document_id, sheet.unwrap_or("all")),
-        label: "[sheet]".to_string(),
+        id: format!("sheet-edit-{}", registry.document_id),
+        label: "[edit]".to_string(),
         page: 0,
         block_id: String::new(),
-        section_title: Some(section_title),
-        quote: grid,
+        section_title: Some(format!("{title} (proposed spreadsheet edit)")),
+        quote: format!(
+            "Proposed {op_count} spreadsheet edit(s) for '{title}'{}. Awaiting user approval — not saved to disk yet.",
+            if summary.is_empty() {
+                String::new()
+            } else {
+                format!(": {summary}")
+            }
+        ),
         bbox_list: serde_json::json!([]),
         document_id: registry.document_id.to_string(),
-        source: "sheet_source".to_string(),
+        source: "office_proposal".to_string(),
     };
     Ok(RagToolExecutionOutput {
         citations: vec![citation],
         trace_candidates: Vec::new(),
         tree_nodes: Vec::new(),
         tool_call: tool_success_call(
-            RagToolName::ReadSheet,
-            serde_json::json!({ "documentId": registry.document_id, "sheet": sheet }),
-            1,
+            RagToolName::ProposeSheetEdit,
+            serde_json::json!({
+                "documentId": registry.document_id,
+                "documentTitle": title,
+                "summary": summary,
+                "expectedModified": preview.expected_modified,
+                "ops": canonical_ops,
+                "resolvedOps": preview.resolved_ops,
+            }),
+            op_count,
+        ),
+    })
+}
+
+fn execute_propose_docx_edit_tool(
+    registry: &RagToolRegistry<'_>,
+    args: &serde_json::Value,
+    office_adapter: Option<&dyn OfficeToolAdapter>,
+) -> Result<RagToolExecutionOutput, String> {
+    let (title, content_type, path) = load_document_for_office_tool(registry.conn, registry.document_id)?;
+    if content_type != "docx" {
+        return Err(format!(
+            "'{title}' is a {content_type} source, not a Word document (.docx)."
+        ));
+    }
+    let raw_patches = args
+        .get("patches")
+        .and_then(|value| value.as_array())
+        .filter(|list| !list.is_empty())
+        .ok_or_else(|| "propose_docx_edit requires a non-empty `patches` array.".to_string())?;
+    let mut requests = Vec::with_capacity(raw_patches.len());
+    for (idx, item) in raw_patches.iter().enumerate() {
+        let paragraph_index = item
+            .get("paragraphIndex")
+            .or_else(|| item.get("paragraph_index"))
+            .and_then(|v| v.as_u64())
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|v| *v >= 1)
+            .ok_or_else(|| {
+                format!(
+                    "Patch {} requires a 1-based `paragraphIndex` from read_docx_paragraphs.",
+                    idx + 1
+                )
+            })?;
+        let old_text = item
+            .get("oldText")
+            .or_else(|| item.get("old_text"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("Patch {} requires non-empty `oldText`.", idx + 1))?
+            .to_string();
+        let new_text = item
+            .get("newText")
+            .or_else(|| item.get("new_text"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                format!(
+                    "Patch {} requires `newText` (use \"\" to delete).",
+                    idx + 1
+                )
+            })?
+            .to_string();
+        requests.push(DocxPatchRequest {
+            paragraph_index,
+            old_text,
+            new_text,
+        });
+    }
+    let adapter = office_adapter.ok_or_else(|| {
+        "Office edit backend adapter is not initialized; cannot validate .docx patches.".to_string()
+    })?;
+    let validation = adapter.validate_docx_patches(std::path::Path::new(&path), &requests)?;
+    if validation.patches.is_empty() {
+        return Err("propose_docx_edit produced no validated patches.".to_string());
+    }
+    let summary = string_arg(args, "summary").unwrap_or_default().to_string();
+    let patch_count = validation.patches.len();
+    let citation = Citation {
+        id: format!("docx-edit-{}", registry.document_id),
+        label: "[edit]".to_string(),
+        page: 0,
+        block_id: String::new(),
+        section_title: Some(format!("{title} (proposed Word edit)")),
+        quote: format!(
+            "Proposed {patch_count} Word paragraph edit(s) for '{title}'{}. Awaiting user approval — not saved to disk yet.",
+            if summary.is_empty() {
+                String::new()
+            } else {
+                format!(": {summary}")
+            }
+        ),
+        bbox_list: serde_json::json!([]),
+        document_id: registry.document_id.to_string(),
+        source: "office_proposal".to_string(),
+    };
+    Ok(RagToolExecutionOutput {
+        citations: vec![citation],
+        trace_candidates: Vec::new(),
+        tree_nodes: Vec::new(),
+        tool_call: tool_success_call(
+            RagToolName::ProposeDocxEdit,
+            serde_json::json!({
+                "documentId": registry.document_id,
+                "documentTitle": title,
+                "summary": summary,
+                "expectedModified": validation.expected_modified,
+                "patches": validation.patches,
+            }),
+            patch_count,
+        ),
+    })
+}
+
+fn is_valid_excel_sheet_name(name: &str) -> bool {
+    let chars = name.chars().count();
+    (1..=31).contains(&chars)
+        && !name
+            .chars()
+            .any(|ch| matches!(ch, '\\' | '/' | '?' | '*' | '[' | ']' | ':'))
+}
+
+fn is_nonempty_string_array(value: Option<&serde_json::Value>) -> bool {
+    value
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| !arr.is_empty() && arr.iter().all(|item| item.as_str().is_some_and(|s| !s.trim().is_empty())))
+}
+
+fn validate_table_spec(table: &serde_json::Value, context: &str) -> Result<(), String> {
+    let Some(obj) = table.as_object() else {
+        return Err(format!("{context}: `table` must be an object."));
+    };
+    let cols = obj
+        .get("columns")
+        .and_then(|v| v.as_array())
+        .filter(|arr| !arr.is_empty())
+        .ok_or_else(|| format!("{context}: `table.columns` must be a non-empty array."))?;
+    if !cols.iter().all(|c| c.is_string()) {
+        return Err(format!("{context}: `table.columns` items must be strings."));
+    }
+    let rows = obj
+        .get("rows")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| format!("{context}: `table.rows` must be an array."))?;
+    for (r_idx, row) in rows.iter().enumerate() {
+        if !row.is_array() {
+            return Err(format!(
+                "{context}: `table.rows[{}]` must be an array.",
+                r_idx
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_two_column_side(val: Option<&serde_json::Value>, label: &str, slide_idx: usize) -> Result<(), String> {
+    let Some(val) = val else {
+        return Err(format!(
+            "Slide {} (two-column) requires `{label}`.",
+            slide_idx + 1
+        ));
+    };
+    if is_nonempty_string_array(Some(val)) {
+        return Ok(());
+    }
+    if let Some(obj) = val.as_object() {
+        if is_nonempty_string_array(obj.get("bullets"))
+            || obj
+                .get("heading")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "Slide {} (two-column): `{label}` must be a non-empty string array or object with `bullets`.",
+        slide_idx + 1
+    ))
+}
+
+fn validate_and_normalize_deliverable_spec(
+    format: &str,
+    suggested_title: &str,
+    spec: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let mut normalized = spec
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "propose_office_deliverable requires `spec` to be a JSON object.".to_string())?;
+
+    match format {
+        "xlsx" => {
+            let sheets = normalized
+                .get("sheets")
+                .and_then(|v| v.as_array())
+                .filter(|arr| !arr.is_empty())
+                .ok_or_else(|| {
+                    "xlsx deliverable `spec.sheets` must be a non-empty array.".to_string()
+                })?;
+            for (idx, sheet) in sheets.iter().enumerate() {
+                let Some(obj) = sheet.as_object() else {
+                    return Err(format!("xlsx `spec.sheets[{idx}]` must be an object."));
+                };
+                let name = obj
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("xlsx `spec.sheets[{idx}].name` is required."))?;
+                if !is_valid_excel_sheet_name(name) {
+                    return Err(format!(
+                        "xlsx sheet name '{name}' must be 1–31 chars and omit \\ / ? * [ ] :."
+                    ));
+                }
+                let cols_len = obj
+                    .get("columns")
+                    .and_then(|v| v.as_array())
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                let rows = obj
+                    .get("rows")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| format!("xlsx `spec.sheets[{idx}].rows` must be an array."))?;
+                for (r_idx, row) in rows.iter().enumerate() {
+                    if !row.is_array() {
+                        return Err(format!(
+                            "xlsx `spec.sheets[{idx}].rows[{r_idx}]` must be an array."
+                        ));
+                    }
+                }
+                if cols_len == 0 && rows.is_empty() {
+                    return Err(format!(
+                        "xlsx `spec.sheets[{idx}]` ('{name}') must have non-empty `columns` or `rows`."
+                    ));
+                }
+            }
+        }
+        "docx" => {
+            if normalized
+                .get("title")
+                .and_then(|v| v.as_str())
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                normalized.insert(
+                    "title".to_string(),
+                    serde_json::Value::String(suggested_title.to_string()),
+                );
+            }
+            let sections = normalized
+                .get("sections")
+                .and_then(|v| v.as_array())
+                .filter(|arr| !arr.is_empty())
+                .ok_or_else(|| {
+                    "docx deliverable `spec.sections` must be a non-empty array.".to_string()
+                })?;
+            for (idx, sec) in sections.iter().enumerate() {
+                let Some(obj) = sec.as_object() else {
+                    return Err(format!("docx `spec.sections[{idx}]` must be an object."));
+                };
+                if let Some(level) = obj.get("level") {
+                    let valid = level.as_u64().is_some_and(|l| (1..=6).contains(&l));
+                    if !valid {
+                        return Err(format!(
+                            "docx `spec.sections[{idx}].level` must be an integer between 1 and 6."
+                        ));
+                    }
+                }
+                if let Some(table) = obj.get("table") {
+                    if !table.is_null() {
+                        validate_table_spec(table, &format!("docx section {}", idx + 1))?;
+                    }
+                }
+                let has_heading = obj
+                    .get("heading")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty());
+                let has_paragraphs = is_nonempty_string_array(obj.get("paragraphs"));
+                let has_bullets = is_nonempty_string_array(obj.get("bullets"));
+                let has_quote = obj
+                    .get("quote")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty());
+                let has_table = obj.get("table").is_some_and(|t| t.is_object());
+                if !has_heading && !has_paragraphs && !has_bullets && !has_quote && !has_table {
+                    return Err(format!(
+                        "docx `spec.sections[{idx}]` must include at least one of heading, paragraphs, bullets, table, or quote."
+                    ));
+                }
+            }
+        }
+        "pptx" => {
+            if normalized
+                .get("title")
+                .and_then(|v| v.as_str())
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                normalized.insert(
+                    "title".to_string(),
+                    serde_json::Value::String(suggested_title.to_string()),
+                );
+            }
+            if let Some(theme) = normalized.get("theme").and_then(|v| v.as_str()) {
+                let lower = theme.trim().to_ascii_lowercase();
+                if !matches!(lower.as_str(), "slate" | "ocean" | "warm") {
+                    return Err(format!(
+                        "pptx deliverable `spec.theme` '{theme}' is invalid; expected 'slate', 'ocean', or 'warm'."
+                    ));
+                }
+            } else {
+                normalized.insert(
+                    "theme".to_string(),
+                    serde_json::Value::String("slate".to_string()),
+                );
+            }
+            let slides = normalized
+                .get("slides")
+                .and_then(|v| v.as_array())
+                .filter(|arr| !arr.is_empty())
+                .ok_or_else(|| {
+                    "pptx deliverable `spec.slides` must be a non-empty array.".to_string()
+                })?;
+            for (idx, slide) in slides.iter().enumerate() {
+                let Some(obj) = slide.as_object() else {
+                    return Err(format!("pptx `spec.slides[{idx}]` must be an object."));
+                };
+                let layout = obj
+                    .get("layout")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .map(str::to_ascii_lowercase)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("pptx `spec.slides[{idx}]` is missing `layout`."))?;
+                let has_title = obj
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty());
+                match layout.as_str() {
+                    "title" => {
+                        if !has_title {
+                            return Err(format!("pptx slide {} (title) requires `title`.", idx + 1));
+                        }
+                    }
+                    "bullets" => {
+                        if !has_title {
+                            return Err(format!("pptx slide {} (bullets) requires `title`.", idx + 1));
+                        }
+                        if !is_nonempty_string_array(obj.get("bullets")) {
+                            return Err(format!(
+                                "pptx slide {} (bullets) requires non-empty `bullets`.",
+                                idx + 1
+                            ));
+                        }
+                    }
+                    "two-column" => {
+                        if !has_title {
+                            return Err(format!(
+                                "pptx slide {} (two-column) requires `title`.",
+                                idx + 1
+                            ));
+                        }
+                        validate_two_column_side(obj.get("leftColumn"), "leftColumn", idx)?;
+                        validate_two_column_side(obj.get("rightColumn"), "rightColumn", idx)?;
+                    }
+                    "table" => {
+                        if !has_title {
+                            return Err(format!("pptx slide {} (table) requires `title`.", idx + 1));
+                        }
+                        let table = obj
+                            .get("table")
+                            .ok_or_else(|| format!("pptx slide {} (table) requires `table`.", idx + 1))?;
+                        validate_table_spec(table, &format!("pptx slide {}", idx + 1))?;
+                    }
+                    "quote" => {
+                        let has_quote = obj
+                            .get("quote")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.trim().is_empty());
+                        if !has_quote {
+                            return Err(format!("pptx slide {} (quote) requires `quote`.", idx + 1));
+                        }
+                    }
+                    other => {
+                        return Err(format!(
+                            "pptx slide {} has unsupported layout '{other}'. Expected title, bullets, two-column, table, or quote.",
+                            idx + 1
+                        ));
+                    }
+                }
+            }
+        }
+        other => {
+            return Err(format!(
+                "Unsupported deliverable format '{other}'. Expected xlsx, docx, or pptx."
+            ));
+        }
+    }
+    Ok(serde_json::Value::Object(normalized))
+}
+
+fn execute_propose_office_deliverable_tool(
+    registry: &RagToolRegistry<'_>,
+    args: &serde_json::Value,
+) -> Result<RagToolExecutionOutput, String> {
+    let format = string_arg(args, "format")
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| {
+            "propose_office_deliverable requires `format` ('xlsx', 'docx', or 'pptx').".to_string()
+        })?;
+    if !matches!(format.as_str(), "xlsx" | "docx" | "pptx") {
+        return Err(format!(
+            "Unsupported deliverable format '{format}'. Expected 'xlsx', 'docx', or 'pptx'."
+        ));
+    }
+    let suggested_title = string_arg(args, "suggestedTitle")
+        .ok_or_else(|| "propose_office_deliverable requires non-empty `suggestedTitle`.".to_string())?
+        .to_string();
+    let raw_spec = args
+        .get("spec")
+        .ok_or_else(|| "propose_office_deliverable requires a `spec` object.".to_string())?;
+    let normalized_spec = validate_and_normalize_deliverable_spec(&format, &suggested_title, raw_spec)?;
+    let target_collection_id = string_arg(args, "targetCollectionId").map(str::to_string);
+    let summary = string_arg(args, "summary").unwrap_or_default().to_string();
+
+    let item_count = match format.as_str() {
+        "xlsx" => normalized_spec["sheets"].as_array().map(Vec::len).unwrap_or(1),
+        "docx" => normalized_spec["sections"].as_array().map(Vec::len).unwrap_or(1),
+        "pptx" => normalized_spec["slides"].as_array().map(Vec::len).unwrap_or(1),
+        _ => 1,
+    };
+
+    let citation = Citation {
+        id: format!(
+            "deliverable-{}-{}",
+            format,
+            suggested_title.chars().take(24).collect::<String>()
+        ),
+        label: "[deliverable]".to_string(),
+        page: 0,
+        block_id: String::new(),
+        section_title: Some(format!("{suggested_title}.{format} (proposed deliverable)")),
+        quote: format!(
+            "Proposed .{format} deliverable '{suggested_title}' ({item_count} item(s)){} — awaiting user confirmation to generate.",
+            if summary.is_empty() {
+                String::new()
+            } else {
+                format!(": {summary}")
+            }
+        ),
+        bbox_list: serde_json::json!([]),
+        document_id: registry.document_id.to_string(),
+        source: "office_proposal".to_string(),
+    };
+
+    Ok(RagToolExecutionOutput {
+        citations: vec![citation],
+        trace_candidates: Vec::new(),
+        tree_nodes: Vec::new(),
+        tool_call: tool_success_call(
+            RagToolName::ProposeOfficeDeliverable,
+            serde_json::json!({
+                "documentId": registry.document_id,
+                "documentTitle": suggested_title,
+                "summary": summary,
+                "format": format,
+                "suggestedTitle": suggested_title,
+                "targetCollectionId": target_collection_id,
+                "deliverableSpec": normalized_spec,
+            }),
+            item_count,
         ),
     })
 }
@@ -2070,6 +3168,25 @@ fn execute_analyze_page_tool(
 ) -> Result<RagToolExecutionOutput, String> {
     let _ = (registry, args, fallback_query);
     Err("analyze_page requires the async multimodal provider path".to_string())
+}
+
+fn tool_error_output(
+    tool: &str,
+    args: &serde_json::Value,
+    error: &str,
+) -> RagToolExecutionOutput {
+    RagToolExecutionOutput {
+        citations: Vec::new(),
+        trace_candidates: Vec::new(),
+        tree_nodes: Vec::new(),
+        tool_call: RetrievalTraceToolCall {
+            tool: tool.to_string(),
+            status: "error".to_string(),
+            input: args.clone(),
+            result_count: 0,
+            error: Some(error.to_string()),
+        },
+    }
 }
 
 fn fallback_search_output(
@@ -2733,7 +3850,7 @@ fn load_manifest_rows(conn: &Connection) -> Result<Vec<ManifestRow>, String> {
                               FROM document_blocks b
                               WHERE b.document_id = d.id AND b.block_role = 'abstract'), '')
              FROM documents d
-             WHERE d.index_status = 'indexed'
+             WHERE d.index_status IN ('indexed', 'stale', 'indexing')
              ORDER BY d.last_opened_at DESC",
         )
         .map_err(|err| format!("Failed to prepare workspace manifest query: {err}"))?;
@@ -3583,10 +4700,27 @@ pub fn build_retrieval_run(
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
+        let selection_page = match request.page {
+            Some(page) => page,
+            None => {
+                // Only PDFs default a missing page number to page 1; non-paginated
+                // Office/text sources (docx/xlsx/note/markdown/web) retain page 0
+                // so they resolve as Reference anchors rather than fake "Page 1".
+                let is_pdf = conn
+                    .query_row(
+                        "SELECT content_type FROM documents WHERE id = ?1 LIMIT 1",
+                        params![request.document_id],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .ok()
+                    .is_none_or(|ct| ct == "pdf");
+                if is_pdf { 1 } else { 0 }
+            }
+        };
         selected.push(EvidenceCandidate {
             chunk_id: "selection".to_string(),
             document_id: request.document_id.to_string(),
-            page: request.page.unwrap_or(1),
+            page: selection_page,
             block_id: request.selected_block_id.unwrap_or("").to_string(),
             section_title: None,
             quote: selected_text.to_string(),
@@ -8099,7 +9233,7 @@ mod tests {
 
     #[test]
     fn rag_tool_registry_exposes_supported_tools() {
-        let names = rag_tool_specs_for_capabilities(false, false)
+        let names = rag_tool_specs_for_capabilities(RagToolCapabilities::default())
             .into_iter()
             .map(|tool| tool.name)
             .collect::<std::collections::BTreeSet<_>>();
@@ -8124,32 +9258,59 @@ mod tests {
                 "query_knowledge_graph",
                 "search_library_knowledge",
                 "list_trending_papers",
-                // Always offered: authored sources expose their Markdown body, and both
-                // tools report a clear error for file-backed documents that have none.
+                // Read-only structured source readers: always offered, and error cleanly
+                // on mismatched file types.
                 "read_note_source",
-                "propose_note_edit",
-                // Always offered: spreadsheets expose their grid; errors for non-xlsx.
-                "read_sheet"
+                "read_sheet",
+                "read_docx_paragraphs",
             ])
         );
-        let vision_names = rag_tool_specs_for_capabilities(true, false)
-            .into_iter()
-            .map(|tool| tool.name)
-            .collect::<std::collections::BTreeSet<_>>();
+        // Proposal tools are strictly gated on `proposals_enabled: true`.
+        let proposal_names = rag_tool_specs_for_capabilities(RagToolCapabilities {
+            proposals_enabled: true,
+            ..RagToolCapabilities::default()
+        })
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect::<std::collections::BTreeSet<_>>();
+        assert!(proposal_names.contains("propose_note_edit"));
+        assert!(proposal_names.contains("propose_sheet_edit"));
+        assert!(proposal_names.contains("propose_docx_edit"));
+        assert!(proposal_names.contains("propose_office_deliverable"));
+
+        let vision_names = rag_tool_specs_for_capabilities(RagToolCapabilities {
+            vision_enabled: true,
+            ..RagToolCapabilities::default()
+        })
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect::<std::collections::BTreeSet<_>>();
         assert!(vision_names.contains("analyze_visual"));
         assert!(vision_names.contains("analyze_page"));
-        let web_names = rag_tool_specs_for_capabilities(false, true)
-            .into_iter()
-            .map(|tool| tool.name)
-            .collect::<std::collections::BTreeSet<_>>();
+        assert!(!vision_names.contains("propose_sheet_edit"));
+
+        let web_names = rag_tool_specs_for_capabilities(RagToolCapabilities {
+            web_enabled: true,
+            ..RagToolCapabilities::default()
+        })
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect::<std::collections::BTreeSet<_>>();
         assert!(web_names.contains("web_search"));
         assert!(web_names.contains("web_fetch"));
         assert!(!web_names.contains("analyze_visual"));
+        assert!(!web_names.contains("propose_office_deliverable"));
+
         assert!(is_registered_rag_tool("open_section"));
         assert!(is_registered_rag_tool("read_tree_node_lines"));
         assert!(is_registered_rag_tool("search_table_facts"));
+        assert!(is_registered_rag_tool("read_docx_paragraphs"));
         assert!(!is_registered_rag_tool("analyze_visual"));
         assert!(!is_registered_rag_tool("analyze_page"));
+        assert!(!is_registered_rag_tool("propose_note_edit"));
+        assert!(!is_registered_rag_tool("propose_sheet_edit"));
+        assert!(!is_registered_rag_tool("propose_docx_edit"));
+        assert!(!is_registered_rag_tool("propose_office_deliverable"));
         assert!(is_registered_rag_tool_for_capabilities(
             "analyze_visual",
             RagToolCapabilities {
@@ -8161,6 +9322,13 @@ mod tests {
             "analyze_page",
             RagToolCapabilities {
                 vision_enabled: true,
+                ..RagToolCapabilities::default()
+            }
+        ));
+        assert!(is_registered_rag_tool_for_capabilities(
+            "propose_sheet_edit",
+            RagToolCapabilities {
+                proposals_enabled: true,
                 ..RagToolCapabilities::default()
             }
         ));
@@ -9199,6 +10367,7 @@ mod tests {
         RagToolCapabilities {
             vision_enabled: false,
             web_enabled: false,
+            proposals_enabled: false,
             max_quote_chars: 400,
         }
     }
@@ -9246,11 +10415,12 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_ignores_non_whitelisted_document_id() {
+    fn dispatch_rejects_non_whitelisted_document_id_with_error() {
         let conn = setup_cross_doc_conn();
         insert_cross_doc_chunk(&conn, "primary", "p1", "primary doc mentions apples");
         insert_cross_doc_chunk(&conn, "evil", "e1", "evil doc mentions apples");
-        // "evil" is not in the whitelist -> dispatch must fall back to the primary doc.
+        // "evil" is not in the whitelist -> dispatch must fail explicitly via
+        // tool_error_output instead of silently falling back to the primary doc.
         let args = serde_json::json!({ "query": "apples", "mode": "literal", "documentId": "evil" });
         let out = execute_rag_tool_call_for_capabilities(
             &conn,
@@ -9261,7 +10431,14 @@ mod tests {
             "apples",
             cross_doc_caps(),
         );
-        assert!(out.citations.iter().all(|c| c.document_id == "primary"));
+        assert_eq!(out.tool_call.status, "error");
+        assert!(out.citations.is_empty());
+        assert!(out
+            .tool_call
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("not accessible"));
     }
 
     #[test]
@@ -9544,5 +10721,522 @@ mod tests {
         let hits = recall_chat_history(&conn, "doc-a", "apples", false, 5).expect("recall");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].document_id, "doc-a");
+    }
+
+    struct MockOfficeToolAdapter {
+        paragraphs: Vec<DocxParagraphItem>,
+    }
+
+    impl OfficeToolAdapter for MockOfficeToolAdapter {
+        fn read_docx_paragraphs(
+            &self,
+            _path: &std::path::Path,
+        ) -> Result<Vec<DocxParagraphItem>, String> {
+            Ok(self.paragraphs.clone())
+        }
+
+        fn preview_xlsx_patches(
+            &self,
+            _path: &std::path::Path,
+            ops: &[serde_json::Value],
+        ) -> Result<XlsxPatchPreviewResult, String> {
+            let resolved_ops = ops
+                .iter()
+                .map(|op| {
+                    let kind = op["op"].as_str().unwrap_or_default().to_string();
+                    ResolvedSheetPatchOp {
+                        op: kind.clone(),
+                        sheet: op.get("sheet").and_then(|v| v.as_str()).map(str::to_string),
+                        cell: op.get("cell").and_then(|v| v.as_str()).map(str::to_string),
+                        value: op.get("value").and_then(|v| v.as_str()).map(str::to_string),
+                        cached_value: op
+                            .get("cachedValue")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                        name: op.get("name").and_then(|v| v.as_str()).map(str::to_string),
+                        from: op.get("from").and_then(|v| v.as_str()).map(str::to_string),
+                        to: op.get("to").and_then(|v| v.as_str()).map(str::to_string),
+                        before_row: op
+                            .get("beforeRow")
+                            .and_then(|v| v.as_u64())
+                            .map(|v| v as u32),
+                        count: op.get("count").and_then(|v| v.as_u64()).map(|v| v as u32),
+                        before_value: Some("100".to_string()),
+                        after_value: op.get("value").and_then(|v| v.as_str()).map(str::to_string),
+                        summary: Some(format!("{kind} validated")),
+                    }
+                })
+                .collect();
+            Ok(XlsxPatchPreviewResult {
+                expected_modified: 1700000100,
+                resolved_ops,
+            })
+        }
+
+        fn validate_docx_patches(
+            &self,
+            _path: &std::path::Path,
+            patches: &[DocxPatchRequest],
+        ) -> Result<DocxPatchValidationResult, String> {
+            let mut out = Vec::new();
+            for patch in patches {
+                let p = self
+                    .paragraphs
+                    .iter()
+                    .find(|item| item.index == patch.paragraph_index)
+                    .ok_or_else(|| {
+                        format!("Paragraph {} not found", patch.paragraph_index)
+                    })?;
+                if !p.editable {
+                    return Err(format!(
+                        "Paragraph {} is readonly: {}",
+                        p.index,
+                        p.reason.as_deref().unwrap_or("protected")
+                    ));
+                }
+                if !p.text.contains(&patch.old_text) {
+                    return Err(format!(
+                        "oldText not found in paragraph {}",
+                        p.index
+                    ));
+                }
+                out.push(ValidatedDocxPatch {
+                    paragraph_index: p.index,
+                    role: p.role.clone(),
+                    old_text: patch.old_text.clone(),
+                    new_text: patch.new_text.clone(),
+                    before_text: p.text.clone(),
+                    after_text: p.text.replacen(&patch.old_text, &patch.new_text, 1),
+                });
+            }
+            Ok(DocxPatchValidationResult {
+                expected_modified: 1700000200,
+                patches: out,
+            })
+        }
+    }
+
+    fn setup_office_rag_conn() -> Connection {
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        conn.execute_batch(
+            "CREATE TABLE documents (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                short_title TEXT NOT NULL DEFAULT '',
+                content_type TEXT NOT NULL DEFAULT 'pdf',
+                path TEXT NOT NULL DEFAULT '',
+                body_md TEXT,
+                page_count INTEGER NOT NULL DEFAULT 0,
+                index_status TEXT NOT NULL DEFAULT 'indexed',
+                last_opened_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE document_blocks (
+                id TEXT PRIMARY KEY,
+                document_id TEXT NOT NULL,
+                text TEXT NOT NULL,
+                block_role TEXT NOT NULL DEFAULT 'body'
+            );
+            INSERT INTO documents (id, title, content_type, path) VALUES
+              ('doc-pdf',  'Paper PDF',  'pdf',  '/tmp/paper.pdf'),
+              ('doc-docx', 'Report DOCX','docx', '/tmp/report.docx'),
+              ('doc-xlsx', 'Model XLSX', 'xlsx', '/tmp/model.xlsx');",
+        )
+        .expect("office rag schema");
+        conn
+    }
+
+    #[test]
+    fn structured_and_proposal_tools_route_errors_to_tool_error_output() {
+        let conn = setup_office_rag_conn();
+        let proposal_caps = RagToolCapabilities {
+            proposals_enabled: true,
+            ..RagToolCapabilities::default()
+        };
+
+        // read_note_source on PDF returns status="error" (never fallback_search_output).
+        let out = execute_rag_tool_call_for_capabilities(
+            &conn,
+            "doc-pdf",
+            &[],
+            "read_note_source",
+            &serde_json::json!({}),
+            "fallback",
+            proposal_caps,
+        );
+        assert_eq!(out.tool_call.tool, "read_note_source");
+        assert_eq!(out.tool_call.status, "error");
+        assert!(out.citations.is_empty());
+
+        // Document-scoped tools fail with explicit error when document_id == "" and no documentId.
+        let empty_focus = execute_rag_tool_call_for_capabilities(
+            &conn,
+            "",
+            &["doc-xlsx"],
+            "read_sheet",
+            &serde_json::json!({}),
+            "fallback",
+            proposal_caps,
+        );
+        assert_eq!(empty_focus.tool_call.status, "error");
+        assert!(empty_focus
+            .tool_call
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("documentId"));
+
+        // Calling propose_* when proposals_enabled=false fails explicitly with status="error".
+        let disabled = execute_rag_tool_call_for_capabilities(
+            &conn,
+            "doc-xlsx",
+            &[],
+            "propose_sheet_edit",
+            &serde_json::json!({ "ops": [] }),
+            "fallback",
+            RagToolCapabilities::default(),
+        );
+        assert_eq!(disabled.tool_call.status, "error");
+        assert!(disabled.citations.is_empty());
+    }
+
+    #[test]
+    fn office_read_and_proposal_tools_validate_and_emit_expected_payloads() {
+        let conn = setup_office_rag_conn();
+        let adapter = MockOfficeToolAdapter {
+            paragraphs: vec![
+                DocxParagraphItem {
+                    index: 1,
+                    role: "heading".to_string(),
+                    text: "Executive Summary".to_string(),
+                    editable: true,
+                    reason: None,
+                },
+                DocxParagraphItem {
+                    index: 2,
+                    role: "body".to_string(),
+                    text: "See link for details".to_string(),
+                    editable: false,
+                    reason: Some("contains hyperlink".to_string()),
+                },
+            ],
+        };
+        let caps = RagToolCapabilities {
+            proposals_enabled: true,
+            ..RagToolCapabilities::default()
+        };
+
+        // 1. read_docx_paragraphs
+        let docx_read = execute_rag_tool_call_with_adapter(
+            &conn,
+            "doc-docx",
+            &[],
+            "read_docx_paragraphs",
+            &serde_json::json!({}),
+            "",
+            caps,
+            Some(&adapter),
+        );
+        assert_eq!(docx_read.tool_call.status, "ok");
+        assert_eq!(docx_read.citations[0].source, "docx_paragraph");
+        assert!(docx_read.citations[0]
+            .quote
+            .contains("[P1 · heading · editable] Executive Summary"));
+        assert!(docx_read.citations[0]
+            .quote
+            .contains("[P2 · body · readonly: contains hyperlink]"));
+
+        // 2. propose_docx_edit: readonly paragraph fails closed via status="error".
+        let bad_docx_edit = execute_rag_tool_call_with_adapter(
+            &conn,
+            "doc-docx",
+            &[],
+            "propose_docx_edit",
+            &serde_json::json!({
+                "patches": [{ "paragraphIndex": 2, "oldText": "link", "newText": "report" }]
+            }),
+            "",
+            caps,
+            Some(&adapter),
+        );
+        assert_eq!(bad_docx_edit.tool_call.status, "error");
+        assert!(bad_docx_edit
+            .tool_call
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("readonly"));
+
+        // Valid docx edit succeeds and exposes patches payload.
+        let good_docx_edit = execute_rag_tool_call_with_adapter(
+            &conn,
+            "doc-docx",
+            &[],
+            "propose_docx_edit",
+            &serde_json::json!({
+                "summary": "Clarify heading",
+                "patches": [{ "paragraphIndex": 1, "oldText": "Summary", "newText": "Overview" }]
+            }),
+            "",
+            caps,
+            Some(&adapter),
+        );
+        assert_eq!(good_docx_edit.tool_call.status, "ok");
+        assert_eq!(good_docx_edit.tool_call.input["expectedModified"], 1700000200);
+        assert_eq!(
+            good_docx_edit.tool_call.input["patches"][0]["afterText"],
+            "Executive Overview"
+        );
+
+        // 3. propose_sheet_edit validates and attaches resolvedOps.
+        let sheet_edit = execute_rag_tool_call_with_adapter(
+            &conn,
+            "doc-xlsx",
+            &[],
+            "propose_sheet_edit",
+            &serde_json::json!({
+                "summary": "Update B7",
+                "ops": [{ "op": "set_cell", "sheet": "Summary", "cell": "b7", "value": "=SUM(B2:B6)" }]
+            }),
+            "",
+            caps,
+            Some(&adapter),
+        );
+        assert_eq!(sheet_edit.tool_call.status, "ok");
+        assert_eq!(sheet_edit.tool_call.input["expectedModified"], 1700000100);
+        assert_eq!(sheet_edit.tool_call.input["resolvedOps"][0]["cell"], "B7");
+        assert_eq!(
+            sheet_edit.tool_call.input["resolvedOps"][0]["beforeValue"],
+            "100"
+        );
+    }
+
+    #[test]
+    fn propose_office_deliverable_works_without_focus_and_rejects_invalid_specs() {
+        let conn = setup_office_rag_conn();
+        let caps = RagToolCapabilities {
+            proposals_enabled: true,
+            ..RagToolCapabilities::default()
+        };
+
+        // Library-wide mode (document_id == "") succeeds for valid pptx spec.
+        let pptx_out = execute_rag_tool_call_for_capabilities(
+            &conn,
+            "",
+            &[],
+            "propose_office_deliverable",
+            &serde_json::json!({
+                "format": "pptx",
+                "suggestedTitle": "Q4 Research Brief",
+                "summary": "Executive slides",
+                "spec": {
+                    "theme": "ocean",
+                    "slides": [
+                        { "layout": "title", "title": "Q4 Brief", "subtitle": "Overview" },
+                        { "layout": "bullets", "title": "Findings", "bullets": ["Point A", "Point B"] }
+                    ]
+                }
+            }),
+            "",
+            caps,
+        );
+        assert_eq!(pptx_out.tool_call.status, "ok");
+        assert_eq!(pptx_out.tool_call.input["format"], "pptx");
+        assert_eq!(pptx_out.tool_call.input["suggestedTitle"], "Q4 Research Brief");
+        assert_eq!(pptx_out.tool_call.input["deliverableSpec"]["theme"], "ocean");
+
+        // Invalid xlsx sheet name fails with status="error".
+        let bad_xlsx = execute_rag_tool_call_for_capabilities(
+            &conn,
+            "",
+            &[],
+            "propose_office_deliverable",
+            &serde_json::json!({
+                "format": "xlsx",
+                "suggestedTitle": "Bad Sheet",
+                "spec": {
+                    "sheets": [{ "name": "Bad/Name", "columns": ["A"], "rows": [[1]] }]
+                }
+            }),
+            "",
+            caps,
+        );
+        assert_eq!(bad_xlsx.tool_call.status, "error");
+        assert!(bad_xlsx.citations.is_empty());
+    }
+
+    #[test]
+    fn workspace_manifest_retains_referenced_stale_and_indexing_docs() {
+        let conn = setup_office_rag_conn();
+        conn.execute_batch(
+            "INSERT INTO documents (id, short_title, title, path, page_count, index_status, last_opened_at) VALUES
+               ('ref-stale', 'StaleRef', 'Stale Doc', '/lib/stale.xlsx', 1, 'stale', 90),
+               ('ref-indexing', 'IdxRef', 'Indexing Doc', '/lib/idx.docx', 1, 'indexing', 80),
+               ('unindexed', 'Pend', 'Pending Doc', '/lib/pend.pdf', 1, 'pending', 70);",
+        )
+        .expect("seed");
+
+        let manifest = load_workspace_manifest(
+            &conn,
+            "summary",
+            "doc-pdf",
+            &["ref-stale", "ref-indexing"],
+        )
+        .expect("manifest");
+        assert!(manifest.document_ids.iter().any(|id| id == "ref-stale"));
+        assert!(manifest.document_ids.iter().any(|id| id == "ref-indexing"));
+        assert!(manifest.all_document_ids.iter().any(|id| id == "ref-stale"));
+        assert!(manifest.all_document_ids.iter().any(|id| id == "ref-indexing"));
+        assert!(!manifest.document_ids.iter().any(|id| id == "unindexed"));
+    }
+
+    #[test]
+    fn read_sheet_paginates_and_chunks_citations_with_unique_start_row_ids() {
+        let conn = setup_office_rag_conn();
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "lumenfolio-rag-sheet-{}-{suffix}.xlsx",
+            std::process::id()
+        ));
+        // Build a minimal xlsx with 20 rows so pagination produces distinct chunk IDs.
+        let mut rows_xml = String::new();
+        for r in 1..=20 {
+            rows_xml.push_str(&format!(
+                r#"<row r="{r}"><c r="A{r}" t="inlineStr"><is><t>Item {r} with descriptive text for chunking</t></is></c><c r="B{r}"><v>{r}</v></c></row>"#
+            ));
+        }
+        let sheet_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{rows_xml}</sheetData></worksheet>"#
+        );
+        {
+            let file = std::fs::File::create(&path).expect("create xlsx");
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            use std::io::Write as _;
+            for (name, body) in [
+                ("[Content_Types].xml", r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#),
+                ("_rels/.rels", r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#),
+                ("xl/workbook.xml", r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#),
+                ("xl/_rels/workbook.xml.rels", r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#),
+                ("xl/worksheets/sheet1.xml", sheet_xml.as_str()),
+            ] {
+                writer.start_file(name, opts).expect("entry");
+                writer.write_all(body.as_bytes()).expect("write");
+            }
+            writer.finish().expect("finish");
+        }
+        conn.execute(
+            "UPDATE documents SET path = ?1 WHERE id = 'doc-xlsx'",
+            params![path.to_string_lossy().to_string()],
+        )
+        .expect("update path");
+
+        let p1 = execute_rag_tool_call_for_capabilities(
+            &conn,
+            "doc-xlsx",
+            &[],
+            "read_sheet",
+            &serde_json::json!({ "sheet": "Sheet1", "startRow": 1, "maxRows": 10 }),
+            "",
+            RagToolCapabilities::default(),
+        );
+        let p2 = execute_rag_tool_call_for_capabilities(
+            &conn,
+            "doc-xlsx",
+            &[],
+            "read_sheet",
+            &serde_json::json!({ "sheet": "Sheet1", "startRow": 11, "maxRows": 10 }),
+            "",
+            RagToolCapabilities::default(),
+        );
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(p1.tool_call.status, "ok");
+        assert_eq!(p2.tool_call.status, "ok");
+        assert!(p1.citations.len() >= 2, "long output should chunk cleanly");
+        assert!(p1.citations[0].id.contains("-r1-"));
+        assert!(p2.citations[0].id.contains("-r11-"));
+        let p1_text: String = p1.citations.iter().map(|c| c.quote.as_str()).collect::<Vec<_>>().join("\n");
+        let p2_text: String = p2.citations.iter().map(|c| c.quote.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(p1_text.contains("| 10 | Item 10"), "{p1_text}");
+        assert!(!p1_text.contains("| 11 |"), "{p1_text}");
+        assert!(p2_text.contains("| 11 | Item 11"), "{p2_text}");
+        assert!(p2_text.contains("| 20 | Item 20"), "{p2_text}");
+    }
+
+    #[test]
+    fn non_pdf_selection_does_not_default_page_to_one() {
+        let conn = setup_office_rag_conn();
+        conn.execute_batch(
+            "CREATE TABLE document_pages (document_id TEXT, page_no INTEGER, width REAL, height REAL, text TEXT);
+             DROP TABLE IF EXISTS document_blocks;
+             CREATE TABLE document_blocks (id TEXT PRIMARY KEY, document_id TEXT, page_no INTEGER, block_index INTEGER, text TEXT, bbox_json TEXT, block_role TEXT, region_index INTEGER, region_id TEXT);
+             CREATE TABLE document_lines (id TEXT PRIMARY KEY, document_id TEXT, page_no INTEGER, line_no INTEGER, block_id TEXT, block_index INTEGER, text TEXT, bbox_json TEXT, source_order_json TEXT, region_index INTEGER, region_id TEXT);
+             CREATE TABLE document_chunks (id TEXT PRIMARY KEY, document_id TEXT, page_no INTEGER, block_ids_json TEXT, text TEXT, bbox_refs_json TEXT);
+             CREATE VIRTUAL TABLE document_chunks_fts USING fts5(chunk_id UNINDEXED, document_id UNINDEXED, text);
+             CREATE TABLE document_outlines (id TEXT PRIMARY KEY, document_id TEXT, title TEXT, level INTEGER, page_start INTEGER, page_end INTEGER, order_index INTEGER, created_at INTEGER, updated_at INTEGER);
+             CREATE TABLE structure_tree_nodes (id TEXT PRIMARY KEY, document_id TEXT, parent_id TEXT, title TEXT, level INTEGER, page_start INTEGER, page_end INTEGER, block_start_index INTEGER, block_end_index INTEGER, keywords_json TEXT, visual_hint_json TEXT, order_index INTEGER, tree_version INTEGER, created_at INTEGER, updated_at INTEGER);
+             CREATE TABLE document_tables (id TEXT PRIMARY KEY, document_id TEXT, page_no INTEGER, caption TEXT, bbox_json TEXT, visual_asset_id TEXT, source TEXT, confidence REAL, created_at INTEGER);
+             CREATE TABLE document_table_cells (id TEXT PRIMARY KEY, table_id TEXT, row_index INTEGER, col_index INTEGER, row_span INTEGER, col_span INTEGER, text TEXT, bbox_json TEXT, is_header INTEGER, confidence REAL);
+             CREATE TABLE document_table_facts (id TEXT PRIMARY KEY, document_id TEXT, table_id TEXT, page_no INTEGER, row_label TEXT, column_label TEXT, value_text TEXT, fact_text TEXT, bbox_json TEXT, source TEXT, confidence REAL);
+             CREATE VIRTUAL TABLE document_table_facts_fts USING fts5(fact_id UNINDEXED, document_id UNINDEXED, table_id UNINDEXED, text);
+             CREATE TABLE document_visual_assets (id TEXT PRIMARY KEY, document_id TEXT, page_no INTEGER, asset_type TEXT, caption TEXT, bbox_json TEXT, image_path TEXT, ocr_text TEXT, nearby_text TEXT, linked_block_ids_json TEXT, source TEXT, confidence REAL, created_at INTEGER);
+             CREATE TABLE retrieval_evidence_runs (id TEXT PRIMARY KEY, document_id TEXT, question TEXT, intent TEXT, tree_node_ids_json TEXT, fts_candidate_ids_json TEXT, wiki_candidate_ids_json TEXT, vector_candidate_ids_json TEXT, selected_candidate_ids_json TEXT, finalize_gate_json TEXT, created_at INTEGER);
+             INSERT INTO document_blocks VALUES ('b1', 'doc-docx', 0, 1, 'Selected paragraph content', '[]', 'body', 0, '');
+             INSERT INTO document_blocks VALUES ('b2', 'doc-pdf', 1, 1, 'PDF content', '[]', 'body', 0, '');",
+        )
+        .expect("retrieval tables");
+
+        let docx_run = build_retrieval_run(
+            &conn,
+            RetrievalRequest {
+                document_id: "doc-docx",
+                question: "Explain this",
+                retrieval_query: None,
+                selected_text: Some("Selected paragraph content"),
+                selected_block_id: None,
+                selected_bbox_list: None,
+                client_context: None,
+                page: None,
+                page_mode: None,
+                page_source: None,
+                context_budget: crate::model_catalog::ModelContextBudget::default(),
+                force_document_start: false,
+            },
+        )
+        .expect("docx run");
+        let docx_sel = docx_run
+            .citations
+            .iter()
+            .find(|c| c.source == "selection")
+            .expect("docx selection citation");
+        assert_eq!(docx_sel.page, 0);
+
+        let pdf_run = build_retrieval_run(
+            &conn,
+            RetrievalRequest {
+                document_id: "doc-pdf",
+                question: "Explain this",
+                retrieval_query: None,
+                selected_text: Some("PDF content"),
+                selected_block_id: None,
+                selected_bbox_list: None,
+                client_context: None,
+                page: None,
+                page_mode: None,
+                page_source: None,
+                context_budget: crate::model_catalog::ModelContextBudget::default(),
+                force_document_start: false,
+            },
+        )
+        .expect("pdf run");
+        let pdf_sel = pdf_run
+            .citations
+            .iter()
+            .find(|c| c.source == "selection")
+            .expect("pdf selection citation");
+        assert_eq!(pdf_sel.page, 1);
     }
 }
