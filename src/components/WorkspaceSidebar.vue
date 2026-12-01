@@ -519,7 +519,8 @@ function docMeta(doc) {
 function docStatusKind(doc) {
   const status = doc?.indexStatus
   if (status === 'indexed') return 'ready'
-  if (status === 'stale') return 'failed'
+  if (status === 'failed' || (status === 'stale' && doc?.backendIndexFailed)) return 'failed'
+  if (status === 'stale') return 'stale'
   return 'processing'
 }
 
@@ -527,6 +528,7 @@ function docStatusTitle(doc) {
   const kind = docStatusKind(doc)
   if (kind === 'ready') return props.ui.docStatusReady
   if (kind === 'failed') return props.ui.docStatusFailed
+  if (kind === 'stale') return props.ui.statusStale || props.ui.docStatusProcessing
   return props.ui.docStatusProcessing
 }
 
@@ -2297,6 +2299,11 @@ onBeforeUnmount(() => {
 .doc-status-dot.failed {
   background: #e06464;
   box-shadow: 0 0 0 2px rgba(198, 73, 73, 0.14);
+}
+
+.doc-status-dot.stale {
+  background: #f0b54a;
+  box-shadow: 0 0 0 2px rgba(240, 181, 74, 0.14);
 }
 
 .doc-status-dot.processing {
