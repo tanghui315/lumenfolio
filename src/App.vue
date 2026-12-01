@@ -12,10 +12,12 @@ import {
 } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { translationLanguages } from './mockData'
 import { messages } from './i18n'
 import { normalizeLinkedBlockHover } from './translationLinking'
 import { usePersistedRef, readPersisted, writePersisted } from './persistedState'
+import { testAttrs } from './testAttrs'
 
 const UNCONFIGURED_CHAT_MODEL_ID = 'unconfigured-model'
 const ASSISTANT_STREAM_DRAIN_MS = 35
@@ -446,6 +448,20 @@ const providerDeleteTarget = ref({ key: '', id: '', name: '' })
 // The mounted NoteEditor (only present while an editable source is open). Used to
 // flush pending edits to the database before the agent reads the note.
 const noteEditorRef = ref(null)
+const officeViewerRef = ref(null)
+const officeExternalConflict = ref(null)
+const officeDirtyConfirmOpen = ref(false)
+const officeDirtySaving = ref(false)
+const officeDirtyError = ref('')
+let officeDirtyResolver = null
+let lastWatchedDocId = null
+let allowWindowClose = false
+const officeProposalStates = reactive({})
+const officeProposalBusyKeys = reactive({})
+const officeProposalErrors = reactive({})
+const deliverablesDir = ref('')
+const deliverablesBusy = ref(false)
+const deliverablesStatus = ref('')
 const workspaceDropActive = ref(false)
 const workspaceDropTargetRootId = ref('')
 // C-d: collection row (or '__unfiled__') an OS-file drag is hovering over.
@@ -488,6 +504,8 @@ let visualIndexUnlisten = null
 let knowledgeUnlisten = null
 let translationJobUnlisten = null
 let pdfTranslationUnlisten = null
+let officeFileChangedUnlisten = null
+let closeRequestedUnlisten = null
 let localMessageCounter = 0
 let dragEnterUnlisten = null
 let dragOverUnlisten = null
@@ -782,6 +800,7 @@ async function ensureSessionHistory(session) {
         persisted: true,
       }))
       mergeSessionHistoryMessages(session, historyMessages)
+      void loadOfficeProposalStatesForMessages(historyMessages)
       hydrateHistoryRecommendations(session)
       if (session.id === activeSessionId.value) {
         activeCitationId.value = session.messages.flatMap((message) => message.citations || [])[0]?.id || ''
@@ -1755,6 +1774,41 @@ async function saveProxySettings() {
   }
 }
 
+async function loadDeliverablesSettings() {
+  try {
+    const dir = await invoke('get_deliverables_dir')
+    deliverablesDir.value = typeof dir === 'string' ? dir : ''
+    deliverablesStatus.value = ''
+  } catch (err) {
+    console.warn('get_deliverables_dir failed', err)
+  }
+}
+
+async function saveDeliverablesDir() {
+  deliverablesBusy.value = true
+  deliverablesStatus.value = ''
+  try {
+    const saved = await invoke('set_deliverables_dir', { dir: deliverablesDir.value || '' })
+    deliverablesDir.value = typeof saved === 'string' ? saved : ''
+    deliverablesStatus.value = ui.value.deliverablesDirSaved || 'Deliverables folder updated'
+  } catch (err) {
+    deliverablesStatus.value = err?.message || String(err)
+  } finally {
+    deliverablesBusy.value = false
+  }
+}
+
+async function chooseDeliverablesDir() {
+  try {
+    const picked = await invoke('choose_deliverables_dir')
+    if (!picked) return
+    deliverablesDir.value = picked
+    await saveDeliverablesDir()
+  } catch (err) {
+    deliverablesStatus.value = err?.message || String(err)
+  }
+}
+
 async function openSettings() {
   settingsOpen.value = true
   settingsSection.value = 'chat'
@@ -1767,6 +1821,7 @@ async function openSettings() {
   await loadWebSearchSettings()
   await loadProxySettings()
   await loadVaultSettings()
+  await loadDeliverablesSettings()
   await loadBackupSettings()
   await loadTranslationSettings()
   initializeEditableProviders()
@@ -1967,11 +2022,71 @@ async function testChatModelProvider() {
   }
 }
 
+function hasDirtyOfficeDraft() {
+  return Boolean(officeSelected.value && officeViewerRef.value?.isDirty?.())
+}
+
+function resolveOfficeDirtyModal(allowed) {
+  officeDirtyConfirmOpen.value = false
+  officeDirtySaving.value = false
+  officeDirtyError.value = ''
+  const resolver = officeDirtyResolver
+  officeDirtyResolver = null
+  if (resolver) resolver(Boolean(allowed))
+}
+
+function cancelOfficeDirtyConfirm() {
+  if (officeDirtySaving.value) return
+  resolveOfficeDirtyModal(false)
+}
+
+function discardOfficeDirtyAndContinue() {
+  if (officeDirtySaving.value) return
+  officeViewerRef.value?.discardChanges?.()
+  officeExternalConflict.value = null
+  resolveOfficeDirtyModal(true)
+}
+
+async function saveOfficeDirtyAndContinue() {
+  if (officeDirtySaving.value) return
+  officeDirtySaving.value = true
+  officeDirtyError.value = ''
+  try {
+    const saved = await officeViewerRef.value?.flushSave?.()
+    if (saved === false || officeViewerRef.value?.isDirty?.()) {
+      officeDirtySaving.value = false
+      if (!officeDirtyError.value) {
+        officeDirtyError.value = ui.value.settingsSaveFailed || 'Save failed'
+      }
+      return
+    }
+    officeExternalConflict.value = null
+    resolveOfficeDirtyModal(true)
+  } catch (err) {
+    officeDirtySaving.value = false
+    officeDirtyError.value = err?.message || String(err)
+  }
+}
+
+function confirmLeaveDirtyOfficeDoc() {
+  if (!hasDirtyOfficeDraft()) return Promise.resolve(true)
+  if (officeDirtyConfirmOpen.value) return Promise.resolve(false)
+  officeDirtyError.value = ''
+  officeDirtySaving.value = false
+  officeDirtyConfirmOpen.value = true
+  return new Promise((resolve) => {
+    officeDirtyResolver = resolve
+  })
+}
+
 // Open a document as a tab and activate it. Appends to the working set if new,
 // otherwise just activates the existing tab. The single entry point for sidebar
 // selection, cross-document jumps, and restore.
-function openTab(docId) {
-  if (!docId) return
+async function openTab(docId) {
+  if (!docId) return false
+  if (selectedDocId.value !== docId && !(await confirmLeaveDirtyOfficeDoc())) {
+    return false
+  }
   if (!openTabs.value.includes(docId)) {
     openTabs.value = [...openTabs.value, docId]
   }
@@ -1980,6 +2095,7 @@ function openTab(docId) {
     loadChatHistoryForDocument(docId)
     loadNotesForDocument(docId)
   }
+  return true
 }
 
 // Close a tab. If it's the active one, fall to the right neighbour, else left.
@@ -1987,11 +2103,11 @@ function openTab(docId) {
 // some document (falling back to allDocs[0]), so we keep that doc as the sole tab
 // rather than blanking selectedDocId (which would leave the reader showing a doc
 // with no matching active tab). The document itself stays in the sidebar regardless.
-function selectDoc(docId) {
+async function selectDoc(docId) {
   // Selecting a document leaves the Trending feed / knowledge graph.
+  if (!(await openTab(docId))) return
   trendingView.value = false
   graphView.value = false
-  openTab(docId)
   // Explicit selection (sidebar / tab) retargets the active conversation's focus
   // to the chosen document, so "Focus" tracks what you're reading. Citation jumps
   // go through openTab() directly (handleCitationClick) and intentionally keep the
@@ -2074,18 +2190,20 @@ async function fetchKnowledgeGraph() {
   }
 }
 
-function handleOpenGraph() {
+async function handleOpenGraph() {
   // Clicking the sidebar entry again while the graph is open toggles it closed.
   if (graphView.value) {
     handleCloseGraph()
     return
   }
+  if (!(await confirmLeaveDirtyOfficeDoc())) return
   graphFocusOnOpen.value = false
   openGraphView()
 }
 
 // Return to the "ask my knowledge base" home: leave any doc / trending / graph.
-function goHome() {
+async function goHome() {
+  if (!(await confirmLeaveDirtyOfficeDoc())) return
   trendingView.value = false
   graphView.value = false
   selectedDocId.value = ''
@@ -2111,8 +2229,9 @@ function openGraphView() {
   }
 }
 
-function handleOpenTrending() {
+async function handleOpenTrending() {
   if (!trendingEnabled.value) return
+  if (!trendingView.value && !(await confirmLeaveDirtyOfficeDoc())) return
   graphView.value = false
   trendingView.value = true
   if (trendingStatus.value === 'idle' || trendingStatus.value === 'failed') {
@@ -2191,20 +2310,37 @@ watch(selectedDocId, (documentId) => {
   if (doc) scheduleDocumentPrecipitation(doc)
 })
 
+watch(selectedDocument, (doc, prevDoc) => {
+  if (doc?.id !== prevDoc?.id) {
+    officeExternalConflict.value = null
+  }
+  const watchId = doc && doc.id !== 'empty' && !isEditableSourceDoc(doc) ? doc.id : null
+  if (watchId !== lastWatchedDocId) {
+    lastWatchedDocId = watchId
+    invoke('set_watched_document', { documentId: watchId }).catch(() => {})
+  }
+})
+
 // Turning the feature on retroactively precipitates the existing library.
 watch(knowledgeEnabled, (enabled) => {
   if (enabled) backfillPrecipitation()
 })
 
-function handleCitationClick(citation) {
+async function handleCitationClick(citation) {
   // Discovery-tool results (list_trending_papers / search_library_knowledge) are
   // reference chips, not PDF anchors: page 0, no block. Never jump the reader to
   // page 0 or paint a bogus highlight — just open the referenced library doc if
   // there is one (trending has no documentId, so this is a no-op for it).
-  const anchored = Number(citation.page) > 0 || Boolean(citation.blockId)
+  const isDiscoveryOnly = ['knowledge_graph', 'trending', 'web_search', 'web_fetch'].includes(citation?.source)
+  const isOfficeAnchor = !isDiscoveryOnly && (
+    ['sheet_source', 'docx_paragraph', 'office-viewer'].includes(citation?.source)
+    || (citation?.source === 'selection' && Boolean(citation?.locationLabel || citation?.quote))
+    || /^[^\n!]+!(?:\d+|[A-Z]+\d+(?::[A-Z]+\d+)?)(?:\s|$|·)/i.test(String(citation?.quote || '').trim())
+  )
+  const anchored = Number(citation.page) > 0 || Boolean(citation.blockId) || isOfficeAnchor
   if (!anchored) {
     if (citation.documentId && citation.documentId !== selectedDocId.value) {
-      openTab(citation.documentId)
+      await openTab(citation.documentId)
     }
     return
   }
@@ -2212,8 +2348,9 @@ function handleCitationClick(citation) {
   // that case switch to (or open) its tab first; the actual page/highlight is
   // applied after watch(selectedDocument) resets reader state (see pendingCitationJump).
   if (citation.documentId && citation.documentId !== selectedDocId.value) {
+    if (!(await confirmLeaveDirtyOfficeDoc())) return
     pendingCitationJump = citation
-    openTab(citation.documentId)
+    await openTab(citation.documentId)
     return
   }
   applyCitationJump(citation)
@@ -2350,6 +2487,9 @@ function handleSelectCollection(id) {
 // collection. Non-destructive to the files on disk — delete_document only drops
 // the knowledge-base record. Reuses the single-doc delete path per source.
 async function handleClearUnfiled() {
+  if (officeSelected.value && selectedDocument.value && !selectedDocument.value.collectionId) {
+    if (!(await confirmLeaveDirtyOfficeDoc())) return
+  }
   // The backend is the single source of truth for "unfiled" (collection_id IS
   // NULL) and deletes in one transaction. This deliberately does NOT filter on
   // the frontend: a stale/half-loaded collections list must never be able to
@@ -2382,7 +2522,7 @@ async function handleClearUnfiled() {
 async function handleApplyNoteEdit(proposal = {}) {
   const { documentId } = proposal
   if (documentId && documentId !== selectedDocId.value) {
-    selectDoc(documentId)
+    await selectDoc(documentId)
     await nextTick()
   }
   const editor = noteEditorRef.value
@@ -2398,6 +2538,326 @@ async function handleApplyNoteEdit(proposal = {}) {
     // rather than falling back to a whole-note overwrite, which is exactly the
     // silent data loss precise edits exist to prevent.
     workspaceError.value = err?.message || String(err)
+  }
+}
+
+function updateOfficeDocDiskMeta(doc, meta = {}, { markStale = false } = {}) {
+  if (!doc) return
+  const fileSize = Number(meta?.fileSize ?? meta?.size)
+  if (Number.isFinite(fileSize) && fileSize > 0) {
+    const sizeText = formatFileSize(fileSize)
+    doc.size = fileSize
+    doc.lastOpened = { en: sizeText, zh: sizeText }
+  }
+  const modified = Number(meta?.modified)
+  if (Number.isFinite(modified) && modified > 0) {
+    doc.modified = modified
+  }
+  if (markStale) {
+    doc.status = 'stale'
+    doc.statusTone = 'warning'
+    doc.indexStatus = 'stale'
+    doc.backendIndexFailed = false
+  }
+}
+
+function handleOfficeSaved(payload = {}) {
+  officeExternalConflict.value = null
+  const docId = payload?.documentId || selectedDocId.value
+  const target = allDocs.value.find((item) => item.id === docId)
+  if (target) updateOfficeDocDiskMeta(target, payload)
+}
+
+function handleOfficeError(message = '') {
+  if (officeDirtyConfirmOpen.value && message) {
+    officeDirtyError.value = message
+  }
+}
+
+function handleReloadExternalOfficeDoc() {
+  officeExternalConflict.value = null
+}
+
+function handleOfficeFileChanged(payload = {}) {
+  const documentId = payload?.documentId
+  if (!documentId) return
+  const target = allDocs.value.find((item) => item.id === documentId)
+  if (target) {
+    updateOfficeDocDiskMeta(target, payload, { markStale: payload.kind === 'modified' })
+  }
+  if (selectedDocId.value === documentId && officeSelected.value) {
+    const viewer = officeViewerRef.value
+    if (payload.kind === 'missing' || viewer?.isDirty?.()) {
+      officeExternalConflict.value = {
+        documentId,
+        kind: payload.kind || 'modified',
+        modified: Number(payload.modified || 0),
+        fileSize: Number(payload.fileSize || 0),
+      }
+    } else {
+      officeExternalConflict.value = null
+      void viewer?.reloadFromDisk?.()
+    }
+  }
+}
+
+async function loadOfficeProposalStatesForMessages(messagesList = []) {
+  const turnIds = [...new Set(
+    messagesList
+      .filter((message) => message?.role === 'assistant')
+      .map((message) => String(message.turnId || message.activityEventId || '').trim())
+      .filter(Boolean),
+  )]
+  if (!turnIds.length) return
+  try {
+    const records = await invoke('load_office_proposal_states', { turnIds })
+    if (!Array.isArray(records)) return
+    for (const rec of records) {
+      if (!rec?.turnId || !Number.isInteger(rec.eventIndex)) continue
+      officeProposalStates[`${rec.turnId}:${rec.eventIndex}`] = rec
+    }
+  } catch (err) {
+    console.warn('load_office_proposal_states failed', err)
+  }
+}
+
+async function persistOfficeProposalState({
+  turnId,
+  eventIndex,
+  documentId = null,
+  status,
+  backupId = null,
+  generatedDocId = null,
+}) {
+  const cleanTurnId = String(turnId || '').trim()
+  const key = `${cleanTurnId}:${eventIndex}`
+  const record = {
+    turnId: cleanTurnId,
+    eventIndex,
+    documentId: documentId || null,
+    status,
+    backupId: backupId || null,
+    generatedDocId: generatedDocId || null,
+    updatedAt: Math.floor(Date.now() / 1000),
+  }
+  officeProposalStates[key] = record
+  if (cleanTurnId && Number.isInteger(eventIndex)) {
+    await invoke('upsert_office_proposal_state', {
+      input: {
+        turnId: cleanTurnId,
+        eventIndex,
+        documentId: documentId || null,
+        status,
+        backupId: backupId || null,
+        generatedDocId: generatedDocId || null,
+      },
+    }).catch((err) => {
+      console.warn('upsert_office_proposal_state failed', err)
+    })
+  }
+  return record
+}
+
+function addDocumentSnapshotToWorkspace(rawDoc) {
+  if (!rawDoc?.id) return
+  const rootId = String(rawDoc.workspace_root_id || 'root-knowledge-base')
+  const existingRoot = workspace.roots.find((root) => root.id === rootId)
+  if (!existingRoot) {
+    const { root } = upsertWorkspaceRootSnapshot({
+      root: { id: rootId, path: 'lumenfolio://knowledge' },
+      documents: [rawDoc],
+    })
+    if (root) root.collapsed = false
+    return
+  }
+  const normalized = createLocalDocument(rawDoc)
+  if (!Array.isArray(existingRoot.folders) || !existingRoot.folders.length) {
+    existingRoot.folders = [{ id: `${rootId}-pdfs`, name: { en: 'PDFs', zh: 'PDF 文件' }, docs: [normalized] }]
+  } else {
+    const docs = existingRoot.folders[0].docs
+    const idx = docs.findIndex((item) => item.id === normalized.id)
+    if (idx >= 0) docs.splice(idx, 1, normalized)
+    else docs.push(normalized)
+  }
+  existingRoot.collapsed = false
+}
+
+function sanitizeSheetPatchOp(op) {
+  if (!op || typeof op !== 'object') return op
+  if (op.op === 'set_cell') {
+    return {
+      op: 'set_cell',
+      sheet: op.sheet,
+      cell: op.cell,
+      value: op.value ?? op.afterValue ?? '',
+      cachedValue: op.cachedValue ?? null,
+    }
+  }
+  if (op.op === 'add_sheet') return { op: 'add_sheet', name: op.name }
+  if (op.op === 'rename_sheet') return { op: 'rename_sheet', from: op.from, to: op.to }
+  if (op.op === 'insert_rows') {
+    return {
+      op: 'insert_rows',
+      sheet: op.sheet,
+      beforeRow: Number(op.beforeRow),
+      count: Number(op.count),
+    }
+  }
+  return op
+}
+
+async function handleApplyOfficeProposal({ proposal, turnId, stateKey } = {}) {
+  if (!proposal || !stateKey || officeProposalBusyKeys[stateKey]) return
+  if (officeProposalStates[stateKey]?.status === 'applied') return
+  if (proposal.documentId && proposal.documentId === selectedDocId.value && hasDirtyOfficeDraft()) {
+    if (!(await confirmLeaveDirtyOfficeDoc())) return
+  }
+  officeProposalBusyKeys[stateKey] = true
+  officeProposalErrors[stateKey] = ''
+  try {
+    let result = null
+    if (proposal.toolName === 'propose_sheet_edit' || proposal.kind === 'sheet_edit' || proposal.kind === 'sheet') {
+      const rawOps = Array.isArray(proposal.ops) && proposal.ops.length
+        ? proposal.ops
+        : (proposal.resolvedOps || [])
+      const ops = rawOps.map(sanitizeSheetPatchOp)
+      result = await invoke('apply_xlsx_patches', {
+        documentId: proposal.documentId,
+        ops,
+        expectedModified: proposal.expectedModified ?? null,
+      })
+    } else if (proposal.toolName === 'propose_docx_edit' || proposal.kind === 'docx_edit' || proposal.kind === 'docx') {
+      result = await invoke('apply_docx_patches', {
+        documentId: proposal.documentId,
+        patches: (proposal.patches || []).map((patch) => ({
+          paragraphIndex: patch.paragraphIndex ?? null,
+          oldText: patch.oldText,
+          newText: patch.newText,
+        })),
+        expectedModified: proposal.expectedModified ?? null,
+      })
+    } else {
+      throw new Error(`Unsupported office edit proposal: ${proposal.toolName || proposal.kind}`)
+    }
+
+    const target = allDocs.value.find((item) => item.id === proposal.documentId)
+    if (target && result) updateOfficeDocDiskMeta(target, result)
+    await persistOfficeProposalState({
+      turnId: turnId || proposal.turnId,
+      eventIndex: proposal.eventIndex,
+      documentId: proposal.documentId,
+      status: 'applied',
+      backupId: result?.backupId || null,
+    })
+    if (proposal.documentId === selectedDocId.value && officeSelected.value) {
+      officeExternalConflict.value = null
+      await officeViewerRef.value?.reloadFromDisk?.()
+    }
+  } catch (err) {
+    officeProposalErrors[stateKey] = err?.message || String(err)
+  } finally {
+    officeProposalBusyKeys[stateKey] = false
+  }
+}
+
+async function handleUndoOfficeProposal({ proposal, backupId, turnId, stateKey } = {}) {
+  if (!proposal || !stateKey || officeProposalBusyKeys[stateKey]) return
+  if (proposal.documentId && proposal.documentId === selectedDocId.value && hasDirtyOfficeDraft()) {
+    if (!(await confirmLeaveDirtyOfficeDoc())) return
+  }
+  officeProposalBusyKeys[stateKey] = true
+  officeProposalErrors[stateKey] = ''
+  try {
+    const resolvedBackupId = backupId || officeProposalStates[stateKey]?.backupId || null
+    const result = await invoke('restore_office_backup', {
+      documentId: proposal.documentId,
+      backupId: resolvedBackupId,
+    })
+    const target = allDocs.value.find((item) => item.id === proposal.documentId)
+    if (target && result) updateOfficeDocDiskMeta(target, result)
+    await persistOfficeProposalState({
+      turnId: turnId || proposal.turnId,
+      eventIndex: proposal.eventIndex,
+      documentId: proposal.documentId,
+      status: 'undone',
+      backupId: null,
+    })
+    if (proposal.documentId === selectedDocId.value && officeSelected.value) {
+      officeExternalConflict.value = null
+      await officeViewerRef.value?.reloadFromDisk?.()
+    }
+  } catch (err) {
+    officeProposalErrors[stateKey] = err?.message || String(err)
+  } finally {
+    officeProposalBusyKeys[stateKey] = false
+  }
+}
+
+async function handleGenerateOfficeDeliverable({ proposal, title, collectionId, saveAs, turnId, stateKey } = {}) {
+  if (!proposal || !stateKey || officeProposalBusyKeys[stateKey]) return
+  const existing = officeProposalStates[stateKey]
+  if (existing?.status === 'generated' && existing?.generatedDocId) {
+    await selectDoc(existing.generatedDocId)
+    return
+  }
+  officeProposalBusyKeys[stateKey] = true
+  officeProposalErrors[stateKey] = ''
+  try {
+    const format = String(proposal.format || '').toLowerCase()
+    const docTitle = String(title || proposal.suggestedTitle || 'Deliverable').trim() || 'Deliverable'
+    const targetCollectionId = collectionId !== undefined ? collectionId : (proposal.targetCollectionId ?? null)
+    let targetPath = null
+    if (saveAs) {
+      targetPath = await invoke('pick_deliverables_save_path', {
+        suggestedName: docTitle,
+        format,
+      })
+      if (!targetPath) return
+    }
+    let createdDoc = null
+    if (format === 'xlsx') {
+      createdDoc = await invoke('create_xlsx_deliverable', {
+        title: docTitle,
+        spec: proposal.deliverableSpec,
+        collectionId: targetCollectionId,
+        targetPath,
+      })
+    } else if (format === 'docx') {
+      createdDoc = await invoke('create_docx_deliverable', {
+        title: docTitle,
+        spec: proposal.deliverableSpec,
+        collectionId: targetCollectionId,
+        targetPath,
+      })
+    } else if (format === 'pptx') {
+      const { buildPptxDeliverable } = await import('./office/pptxBuilder.js')
+      const bytes = await buildPptxDeliverable(proposal.deliverableSpec)
+      createdDoc = await invoke('save_generated_office_file', {
+        title: docTitle,
+        format: 'pptx',
+        bytes: Array.from(bytes),
+        collectionId: targetCollectionId,
+        targetPath,
+      })
+    } else {
+      throw new Error(`Unsupported deliverable format: ${format}`)
+    }
+    if (createdDoc?.id) {
+      addDocumentSnapshotToWorkspace(createdDoc)
+      await persistOfficeProposalState({
+        turnId: turnId || proposal.turnId,
+        eventIndex: proposal.eventIndex,
+        documentId: createdDoc.id,
+        status: 'generated',
+        generatedDocId: createdDoc.id,
+      })
+      await nextTick()
+      await selectDoc(createdDoc.id)
+    }
+  } catch (err) {
+    officeProposalErrors[stateKey] = err?.message || String(err)
+  } finally {
+    officeProposalBusyKeys[stateKey] = false
   }
 }
 
@@ -2521,6 +2981,10 @@ async function handleSend(payload, selection = null) {
   const referenceDocumentIds = Array.isArray(payloadObject?.mentionedDocIds)
     ? payloadObject.mentionedDocIds.filter((id) => id && id !== focusDocId)
     : []
+  const selectionDocId = selectedQuote?.documentId || focusDocId
+  if (selectionDocId && selectionDocId !== focusDocId && !referenceDocumentIds.includes(selectionDocId)) {
+    referenceDocumentIds.push(selectionDocId)
+  }
   if (!chatModelConfigured.value) return
   const { providerId, modelKey } = parseChatModelOptionId(selectedChatModelId.value)
   if (!messageText.trim() && !imageDataUrl) return
@@ -2528,13 +2992,14 @@ async function handleSend(payload, selection = null) {
     ? [{
       id: nextLocalId('selection-c'),
       label: '[1]',
-      page: selectedQuote.page,
+      page: Number(selectedQuote.page || 0),
       blockId: selectedQuote.blockId || '',
       quote: selectedQuote.text,
       bboxList: selectedQuote.bboxList || [],
-      documentId: focusDocId,
-      source: 'selection',
+      documentId: selectionDocId,
+      source: selectedQuote.source === 'office-viewer' ? 'office-viewer' : 'selection',
       sourceType: selectedQuote.sourceType || 'selection',
+      locationLabel: selectedQuote.locationLabel || '',
     }]
     : []
 
@@ -2582,6 +3047,7 @@ async function handleSend(payload, selection = null) {
   }
   session.messages.push({
     id: assistantMessageId,
+    turnId: activityEventId,
     sessionId: session.id,
     role: 'assistant',
     content: {
@@ -2598,14 +3064,25 @@ async function handleSend(payload, selection = null) {
     retrievalAttemptOffset,
   })
   session.updatedAt = Math.floor(Date.now() / 1000)
-  if (citations.length && selectedDocument.value.id === doc.id) {
+  if (citations.length && selectedDocument.value.id === selectionDocId) {
     const firstCitation = citations[0]
     activeCitationId.value = firstCitation.id
-    activeHighlight.value = firstCitation.source === 'selection' ? null : createHighlight(firstCitation)
+    activeHighlight.value = ['selection', 'office-viewer'].includes(firstCitation.source)
+      ? null
+      : createHighlight(firstCitation)
   }
   if (selectedQuote && lastSelection.value?.text === selectedQuote.text) {
     lastSelection.value = null
   }
+
+  const isNonPagedOffice = selectedQuote?.source === 'office-viewer'
+    ? Number(selectedQuote.page || 0) <= 0
+    : (officeSelected.value && selectedDocument.value?.contentType !== 'pptx')
+  const sendPage = selectedQuote
+    ? (Number(selectedQuote.page || 0) > 0 ? Number(selectedQuote.page) : (isNonPagedOffice ? 0 : null))
+    : (isNonPagedOffice ? null : (citations[0]?.page || activePage.value || null))
+  const viewportSource = selectedQuote?.source
+    || (officeSelected.value ? 'office-viewer' : (editableSelected.value ? 'note-editor' : 'pdf-viewer'))
 
   try {
     await invoke('ask_document_stream', {
@@ -2620,14 +3097,14 @@ async function handleSend(payload, selection = null) {
         selectedBlockId: selectedQuote?.blockId || '',
         selectedBboxList: selectedQuote?.bboxList || [],
         imageDataUrl: imageDataUrl || null,
-        page: selectedQuote?.page || citations[0]?.page || activePage.value || null,
+        page: sendPage,
         viewportContext: {
-          activePage: activePage.value || null,
-          visiblePages: activePage.value ? [activePage.value] : [],
+          activePage: isNonPagedOffice ? null : (activePage.value || null),
+          visiblePages: isNonPagedOffice ? [] : (activePage.value ? [activePage.value] : []),
           selectionPreview: selectedQuote?.text ? selectedQuote.text.slice(0, 500) : '',
           capturedAt: Date.now(),
           sensitivity: 'normal',
-          source: 'pdf-viewer',
+          source: viewportSource,
         },
         referenceDocumentIds,
         maxRetrievalSteps,
@@ -3262,8 +3739,11 @@ function resetRemoveWorkspaceRootConfirm() {
   }
 }
 
-function openRemoveWorkspaceRootConfirm(workspaceRoot = null) {
+async function openRemoveWorkspaceRootConfirm(workspaceRoot = null) {
   if (!workspaceRoot?.id || workspaceStatus.value === 'scanning') return
+  if (officeSelected.value && selectedDocument.value?.workspaceRootId === workspaceRoot.id) {
+    if (!(await confirmLeaveDirtyOfficeDoc())) return
+  }
   removeWorkspaceRootError.value = ''
   removeWorkspaceRootStatus.value = 'idle'
   removeWorkspaceRootTarget.value = {
@@ -3333,8 +3813,9 @@ function confirmRemoveWorkspaceRoot() {
   })()
 }
 
-function openDeleteDocumentConfirm(doc = null) {
+async function openDeleteDocumentConfirm(doc = null) {
   if (!doc?.id || doc.id === 'empty') return
+  if (doc.id === selectedDocId.value && !(await confirmLeaveDirtyOfficeDoc())) return
   documentDeleteError.value = ''
   documentDeleteStatus.value = 'idle'
   documentDeleteTarget.value = {
@@ -3368,35 +3849,34 @@ function removeDocFromWorkspaceState(documentId) {
   return false
 }
 
-function confirmDeleteDocument() {
+async function confirmDeleteDocument() {
   const target = documentDeleteTarget.value
   if (!target?.id || documentDeleteStatus.value === 'deleting') return
+  if (target.id === selectedDocId.value && !(await confirmLeaveDirtyOfficeDoc())) return
   documentDeleteStatus.value = 'deleting'
   documentDeleteError.value = ''
 
-  void (async () => {
-    try {
-      await invoke('delete_document', { documentId: target.id })
-      removeDocFromWorkspaceState(target.id)
-      openTabs.value = openTabs.value.filter((id) => id !== target.id)
-      // Drop per-document caches so a future doc reusing nothing lingers.
-      precipitationQueued.delete(target.id)
-      visualIndexRuns.delete(target.id)
-      // If the deleted document was active, fall back to the first remaining one.
-      if (selectedDocId.value === target.id) {
-        selectedDocId.value = ''
-        if (selectedDocId.value) {
-          loadChatHistoryForDocument(selectedDocId.value)
-        }
+  try {
+    await invoke('delete_document', { documentId: target.id })
+    removeDocFromWorkspaceState(target.id)
+    openTabs.value = openTabs.value.filter((id) => id !== target.id)
+    // Drop per-document caches so a future doc reusing nothing lingers.
+    precipitationQueued.delete(target.id)
+    visualIndexRuns.delete(target.id)
+    // If the deleted document was active, fall back to the first remaining one.
+    if (selectedDocId.value === target.id) {
+      selectedDocId.value = ''
+      if (selectedDocId.value) {
+        loadChatHistoryForDocument(selectedDocId.value)
       }
-      documentDeleteConfirmOpen.value = false
-      documentDeleteStatus.value = 'idle'
-      documentDeleteTarget.value = { id: '', title: '', isNote: false }
-    } catch (err) {
-      documentDeleteStatus.value = 'failed'
-      documentDeleteError.value = err?.message || String(err)
     }
-  })()
+    documentDeleteConfirmOpen.value = false
+    documentDeleteStatus.value = 'idle'
+    documentDeleteTarget.value = { id: '', title: '', isNote: false }
+  } catch (err) {
+    documentDeleteStatus.value = 'failed'
+    documentDeleteError.value = err?.message || String(err)
+  }
 }
 
 function clearChatTurnsWithTimeout(sessionId, turnIds) {
@@ -4402,8 +4882,10 @@ function handleVisualIndexEvent(payload) {
 }
 
 function handleSelection(selection) {
-  activePage.value = selection.page
-  activeBlockId.value = selection.blockId || ''
+  if (Number(selection?.page) > 0) {
+    activePage.value = selection.page
+  }
+  activeBlockId.value = selection?.blockId || ''
   activeHighlight.value = null
 }
 
@@ -4422,8 +4904,14 @@ function retryActiveTranslation() {
 }
 
 function handleAskSelection(selection) {
-  const selected = selection || lastSelection.value
-  if (!selected) return
+  const raw = selection || lastSelection.value
+  if (!raw) return
+  const docId = raw.documentId || (selectedDocument.value?.id && selectedDocument.value.id !== 'empty' ? selectedDocument.value.id : '')
+  const selected = {
+    ...raw,
+    documentId: docId,
+    source: raw.source || (officeSelected.value ? 'office-viewer' : 'pdf-viewer'),
+  }
   handleSelection(selected)
   lastSelection.value = selected
   notesDrawerOpen.value = false
@@ -4882,14 +5370,19 @@ function handleDocumentIndexEvent(payload) {
   if (!documentId) return
   const target = allDocs.value.find((item) => item.id === documentId)
   if (!target) return
+  updateOfficeDocDiskMeta(target, payload)
   if (payload.status === 'indexed') {
     resetTranslationAfterIndexChange(target)
     delete target.indexBeforeReindex
     target.pageCount = payload.pageCount || target.pageCount
     target.indexVersion = payload.indexVersion || target.currentIndexVersion
+    if (payload.indexVersion) {
+      target.currentIndexVersion = payload.indexVersion
+    }
     target.status = 'indexed'
     target.statusTone = 'success'
     target.indexStatus = 'indexed'
+    target.backendIndexFailed = false
     target.treeReady = Boolean(payload.treeReady)
     target.chatReady = Boolean(payload.treeReady)
     target.indexProgress = indexProgressState(
@@ -4997,9 +5490,10 @@ function applyDocumentIndexPendingState(doc, payload = {}) {
         Number.isFinite(eventPercent) ? eventPercent : 0,
       )
     : eventPercent
-  doc.status = 'indexing'
+  doc.status = normalized === 'stale' ? 'stale' : 'indexing'
   doc.statusTone = 'warning'
   doc.indexStatus = normalized
+  doc.backendIndexFailed = false
   doc.indexVersion = 0
   doc.treeReady = false
   doc.chatReady = false
@@ -5164,10 +5658,12 @@ function createLocalDocument(pdf) {
     // Manual sibling order within the collection; drives drag-reorder in the tree.
     position: Number(pdf.position ?? 0),
     path: pdf.path,
+    size: Number(pdf.size || 0),
+    modified: Number(pdf.modified || 0),
     title,
     shortTitle: pdf.short_title || title,
     status: indexFresh ? 'indexed' : indexStatus === 'stale' ? 'stale' : 'indexing',
-    statusTone: indexFresh ? 'success' : indexStatus === 'stale' ? 'danger' : 'warning',
+    statusTone: indexFresh ? 'success' : 'warning',
     indexStatus: indexFresh ? 'indexed' : indexStatus,
     indexVersion,
     currentIndexVersion,
@@ -5338,6 +5834,13 @@ async function probePdfTranslationRuntime() {
   }
 }
 
+function handleBeforeUnload(event) {
+  if (hasDirtyOfficeDraft()) {
+    event.preventDefault()
+    event.returnValue = ''
+  }
+}
+
 onBeforeUnmount(() => {
   clearInterval(translationTimer)
   clearTimeout(translationPageRefreshTimer)
@@ -5355,11 +5858,18 @@ onBeforeUnmount(() => {
   if (knowledgeUnlisten) knowledgeUnlisten()
   if (translationJobUnlisten) translationJobUnlisten()
   if (pdfTranslationUnlisten) pdfTranslationUnlisten()
+  if (officeFileChangedUnlisten) officeFileChangedUnlisten()
+  if (closeRequestedUnlisten) closeRequestedUnlisten()
+  if (lastWatchedDocId) {
+    lastWatchedDocId = null
+    invoke('set_watched_document', { documentId: null }).catch(() => {})
+  }
   if (dragEnterUnlisten) dragEnterUnlisten()
   if (dragOverUnlisten) dragOverUnlisten()
   if (dragLeaveUnlisten) dragLeaveUnlisten()
   if (dragDropUnlisten) dragDropUnlisten()
   if (fileDropIgnoreTimer) clearTimeout(fileDropIgnoreTimer)
+  window.removeEventListener('beforeunload', handleBeforeUnload)
   window.removeEventListener('keydown', handleGlobalKeydown)
 })
 
@@ -5388,7 +5898,30 @@ onMounted(() => {
   } catch (err) {
     // longtask API unavailable — ignore
   }
+  window.addEventListener('beforeunload', handleBeforeUnload)
   window.addEventListener('keydown', handleGlobalKeydown)
+  if (window.__TAURI_INTERNALS__?.metadata?.currentWindow) {
+    getCurrentWindow()
+      .onCloseRequested(async (event) => {
+        if (allowWindowClose || !hasDirtyOfficeDraft()) return
+        event.preventDefault()
+        const ok = await confirmLeaveDirtyOfficeDoc()
+        if (!ok) return
+        allowWindowClose = true
+        try {
+          await getCurrentWindow().close()
+        } catch (err) {
+          allowWindowClose = false
+          console.warn('Window close after dirty confirm failed', err)
+        }
+      })
+      .then((unlisten) => {
+        closeRequestedUnlisten = unlisten
+      })
+      .catch((err) => {
+        console.warn('Failed to listen for window close request', err)
+      })
+  }
   markStartup('app-mounted')
   afterFirstPaint(() => {
     markStartup('app-first-frame')
@@ -5480,6 +6013,13 @@ onMounted(() => {
     pdfTranslationUnlisten = unlisten
   }).catch((err) => {
     console.warn('Failed to listen for PDF translation events', err)
+  })
+  listen('lumenfolio://office-file-changed', (event) => {
+    handleOfficeFileChanged(event.payload)
+  }).then((unlisten) => {
+    officeFileChangedUnlisten = unlisten
+  }).catch((err) => {
+    console.warn('Failed to listen for office file change events', err)
   })
   listen('tauri://drag-enter', (event) => {
     applyTauriDragPosition(event.payload)
@@ -5629,12 +6169,22 @@ onMounted(() => {
 
     <div v-if="!showTrending && !showGraph && !conversationCentered && officeSelected" class="reader-column">
       <OfficeViewer
+        ref="officeViewerRef"
         :key="selectedDocument.id"
         :document-id="selectedDocument.id"
         :content-type="selectedDocument.contentType"
         :title="selectedDocument.shortTitle || selectedDocument.title || ''"
+        :index-status="selectedDocument.indexStatus || ''"
+        :external-change="officeExternalConflict"
         :citation="activeCitation"
         :ui="ui"
+        @ask-selection="handleAskSelection"
+        @reindex="handleReindexDoc(selectedDocument)"
+        @reveal="handleRevealDoc(selectedDocument)"
+        @saved="handleOfficeSaved"
+        @error="handleOfficeError"
+        @reload-external="handleReloadExternalOfficeDoc"
+        @dismiss-external="officeExternalConflict = null"
       />
     </div>
 
@@ -5740,6 +6290,10 @@ onMounted(() => {
       :history-items="sessionHistoryItems"
       :history-open="sessionHistoryOpen"
       :notes-open="notesDrawerOpen"
+      :collections="collections"
+      :office-proposal-states="officeProposalStates"
+      :office-proposal-busy-keys="officeProposalBusyKeys"
+      :office-proposal-errors="officeProposalErrors"
       :locale="locale"
       :ui="ui"
       @toggle-collapse="toggleCollapse"
@@ -5765,6 +6319,10 @@ onMounted(() => {
       @clip-web="handleClipWebPage"
       @open-graph="handleOpenGraph"
       @apply-note-edit="handleApplyNoteEdit"
+      @apply-office-proposal="handleApplyOfficeProposal"
+      @undo-office-proposal="handleUndoOfficeProposal"
+      @generate-office-deliverable="handleGenerateOfficeDeliverable"
+      @save-office-deliverable-as="handleGenerateOfficeDeliverable"
     />
 
     <Transition name="notes-drawer">
@@ -5836,6 +6394,62 @@ onMounted(() => {
             @click="confirmDeleteNote"
           >
             {{ noteDeleteStatus === 'deleting' ? `${ui.delete}...` : ui.delete }}
+          </button>
+        </div>
+      </section>
+    </div>
+
+    <div v-if="officeDirtyConfirmOpen" class="confirm-backdrop" @click.self="cancelOfficeDirtyConfirm">
+      <section
+        class="confirm-modal"
+        role="dialog"
+        aria-modal="true"
+        :aria-label="ui.officeDirtyTitle"
+        v-bind="testAttrs('office-dirty-modal')"
+      >
+        <div class="confirm-head">
+          <div class="confirm-title">{{ ui.officeDirtyTitle }}</div>
+          <button
+            class="confirm-close"
+            type="button"
+            :aria-label="ui.close"
+            :disabled="officeDirtySaving"
+            @click="cancelOfficeDirtyConfirm"
+          >
+            ×
+          </button>
+        </div>
+        <div class="confirm-body">
+          <p>{{ (ui.officeDirtyPrompt || '"{name}" has unsaved edits. Save before leaving?').replace('{name}', selectedDocument.shortTitle || selectedDocument.title || '') }}</p>
+          <div v-if="officeDirtyError" class="confirm-error">{{ officeDirtyError }}</div>
+        </div>
+        <div class="confirm-actions">
+          <button
+            type="button"
+            class="confirm-btn"
+            :disabled="officeDirtySaving"
+            v-bind="testAttrs('office-dirty-cancel')"
+            @click="cancelOfficeDirtyConfirm"
+          >
+            {{ ui.cancel }}
+          </button>
+          <button
+            type="button"
+            class="confirm-btn danger"
+            :disabled="officeDirtySaving"
+            v-bind="testAttrs('office-dirty-discard')"
+            @click="discardOfficeDirtyAndContinue"
+          >
+            {{ ui.officeDiscardChanges }}
+          </button>
+          <button
+            type="button"
+            class="confirm-btn primary"
+            :disabled="officeDirtySaving"
+            v-bind="testAttrs('office-dirty-save')"
+            @click="saveOfficeDirtyAndContinue"
+          >
+            {{ officeDirtySaving ? (ui.saving || 'Saving…') : ui.officeSaveAndContinue }}
           </button>
         </div>
       </section>
@@ -6113,6 +6727,31 @@ onMounted(() => {
                 <span v-if="vaultStatus" class="vault-status">{{ vaultStatus }}</span>
               </div>
             </div>
+
+            <div class="settings-field full">
+              <span class="settings-label">{{ ui.deliverablesDir }}</span>
+              <div class="vault-row">
+                <input
+                  v-model="deliverablesDir"
+                  type="text"
+                  class="vault-input"
+                  :placeholder="ui.deliverablesDirPlaceholder"
+                  v-bind="testAttrs('settings-deliverables-dir-input')"
+                  @change="saveDeliverablesDir"
+                />
+                <button
+                  type="button"
+                  class="settings-btn"
+                  :disabled="deliverablesBusy"
+                  v-bind="testAttrs('settings-deliverables-dir-browse')"
+                  @click="chooseDeliverablesDir"
+                >
+                  {{ ui.browse }}
+                </button>
+                <span v-if="deliverablesStatus" class="vault-status">{{ deliverablesStatus }}</span>
+              </div>
+            </div>
+            <div class="settings-note full">{{ ui.deliverablesDirHint }}</div>
 
             <!-- Collections and chat history live only in the database; notes are
                  already safe as .md. This snapshots the rest. -->
@@ -6899,6 +7538,16 @@ onMounted(() => {
 
 .confirm-btn.danger:hover:not(:disabled) {
   background: rgba(255, 91, 91, 0.24);
+}
+
+.confirm-btn.primary {
+  border-color: rgba(106, 169, 255, 0.45);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+
+.confirm-btn.primary:hover:not(:disabled) {
+  background: rgba(106, 169, 255, 0.28);
 }
 
 .confirm-btn:disabled {
