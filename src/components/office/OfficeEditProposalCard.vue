@@ -23,10 +23,10 @@ const editableTitle = ref(props.proposal?.suggestedTitle || '')
 const selectedCollectionId = ref(props.proposal?.targetCollectionId || '')
 
 watch(
-  () => props.proposal,
-  (next) => {
-    editableTitle.value = next?.suggestedTitle || ''
-    selectedCollectionId.value = next?.targetCollectionId || ''
+  () => props.proposal?.key,
+  () => {
+    editableTitle.value = props.proposal?.suggestedTitle || ''
+    selectedCollectionId.value = props.proposal?.targetCollectionId || ''
   },
 )
 

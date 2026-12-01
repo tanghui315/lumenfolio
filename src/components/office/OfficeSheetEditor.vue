@@ -60,6 +60,8 @@ const sheetCaches = shallowRef(new Map())
 const pendingEdits = ref(new Map())
 // Evaluated uncached disk formulas: Map<`${sheet}!${row},${col}`, string>
 const evaluatedDiskFormulas = ref(new Map())
+// Live formula overrides when pendingEdits exist: Map<`${sheet}!${row},${col}`, string>
+const liveFormulaOverrides = ref(new Map())
 const undoStack = ref([])
 const redoStack = ref([])
 
@@ -70,6 +72,8 @@ const draggingSelection = ref(false)
 const editingCell = ref(null) // { sheet, row, col, draft }
 const formulaBarDraft = ref('')
 const formulaBarFocused = ref(false)
+const formulaBarEditTarget = ref(null) // { sheet, row, col } | null
+let formulaBarCancelling = false
 
 // View-only sort/filter (never dirties the file)
 const sortState = ref({ col: 0, dir: '' }) // '' | 'asc' | 'desc'
@@ -87,8 +91,25 @@ const viewportHeight = ref(500)
 let scrollRafId = 0
 let resizeObserver = null
 let formulaEvaluator = null
+let activeCommitPromise = Promise.resolve()
 
-const dirty = computed(() => pendingEdits.value.size > 0)
+const hasUncommittedInlineEdit = computed(() => {
+  if (!editingCell.value) return false
+  const { sheet, row, col, draft } = editingCell.value
+  return String(draft ?? '') !== String(getCellRawInput(sheet, row, col) ?? '')
+})
+
+const hasUncommittedFormulaBarEdit = computed(() => {
+  const target = formulaBarEditTarget.value
+  if (!formulaBarFocused.value || !target?.sheet) return false
+  return String(formulaBarDraft.value ?? '') !== String(getCellRawInput(target.sheet, target.row, target.col) ?? '')
+})
+
+const dirty = computed(() => (
+  pendingEdits.value.size > 0
+  || hasUncommittedInlineEdit.value
+  || hasUncommittedFormulaBarEdit.value
+))
 
 watch(dirty, (val) => emit('dirty-change', val), { immediate: true })
 watch(saving, (val) => emit('saving-change', val), { immediate: true })
@@ -198,9 +219,15 @@ function getCellDisplay(sheet, row, col) {
   if (pending) return pending.displayValue ?? pending.value ?? ''
   const base = getSheetCache(sheet)?.cells.get(`${row},${col}`)
   if (!base) return ''
-  if (base.formula && !base.displayValue) {
-    const evaluated = evaluatedDiskFormulas.value.get(`${sheet}!${row},${col}`)
-    if (evaluated !== undefined) return evaluated
+  if (base.formula) {
+    if (pendingEdits.value.size > 0) {
+      const live = liveFormulaOverrides.value.get(`${sheet}!${row},${col}`)
+      if (live !== undefined) return live
+    }
+    if (!base.displayValue) {
+      const evaluated = evaluatedDiskFormulas.value.get(`${sheet}!${row},${col}`)
+      if (evaluated !== undefined) return evaluated
+    }
   }
   return base.displayValue ?? base.rawValue ?? ''
 }
@@ -445,7 +472,10 @@ async function fetchWindow(sheetName, rowStart, colStart, { force = false } = {}
       if (Array.isArray(payload.sheetNames)) {
         sheetNames.value = payload.sheetNames
       }
-      if (!activeSheet.value && resolvedName) {
+      if (
+        resolvedName
+        && (!activeSheet.value || (Array.isArray(payload.sheetNames) && !payload.sheetNames.includes(activeSheet.value)))
+      ) {
         activeSheet.value = resolvedName
       }
       if (payload.modified != null) lastModified.value = payload.modified
@@ -478,11 +508,13 @@ async function fetchWindow(sheetName, rowStart, colStart, { force = false } = {}
       }
 
       const uncachedFormulaCells = []
+      const windowFormulaCells = []
       if (Array.isArray(payload.cells)) {
         for (const cell of payload.cells) {
           targetCache.cells.set(`${cell.row},${cell.col}`, cell)
-          if (cell.formula && !cell.displayValue) {
-            uncachedFormulaCells.push(cell)
+          if (cell.formula) {
+            windowFormulaCells.push(cell)
+            if (!cell.displayValue) uncachedFormulaCells.push(cell)
           }
         }
       }
@@ -492,6 +524,9 @@ async function fetchWindow(sheetName, rowStart, colStart, { force = false } = {}
 
       if (uncachedFormulaCells.length) {
         void evaluateUncachedCells(resolvedName, uncachedFormulaCells)
+      }
+      if (pendingEdits.value.size > 0 && windowFormulaCells.length) {
+        void reevaluateDependentPendingFormulas()
       }
       return targetCache
     } finally {
@@ -504,13 +539,21 @@ async function fetchWindow(sheetName, rowStart, colStart, { force = false } = {}
   return reqPromise
 }
 
+function shouldOverrideFormulaDisplay(cell, res) {
+  if (res.ok) return true
+  if (!cell.displayValue) return true
+  return res.error !== '#NAME?' && res.error !== '#ERROR!'
+}
+
 async function evaluateUncachedCells(sheet, cells) {
   try {
     const evaluator = await getFormulaEvaluator()
     const nextMap = new Map(evaluatedDiskFormulas.value)
     for (const cell of cells) {
       const res = await evaluator.evaluate(cell.formula, { row: cell.row, col: cell.col, sheet })
-      nextMap.set(`${sheet}!${cell.row},${cell.col}`, res.displayValue)
+      if (shouldOverrideFormulaDisplay(cell, res)) {
+        nextMap.set(`${sheet}!${cell.row},${cell.col}`, res.displayValue)
+      }
     }
     evaluatedDiskFormulas.value = nextMap
   } catch {
@@ -569,6 +612,7 @@ async function loadInitial({ preserveSheet = false } = {}) {
   }
   sheetCaches.value = new Map()
   evaluatedDiskFormulas.value = new Map()
+  liveFormulaOverrides.value = new Map()
 
   try {
     await fetchWindow(preserveSheet ? activeSheet.value : '', 1, 1, { force: true })
@@ -588,6 +632,7 @@ async function loadInitial({ preserveSheet = false } = {}) {
 async function selectSheet(name) {
   if (!name || name === activeSheet.value) return
   await commitInlineEdit()
+  await commitFormulaBar()
   activeSheet.value = name
   sortState.value = { col: 0, dir: '' }
   filterState.value = { col: 0, query: '' }
@@ -633,6 +678,9 @@ function selectCell(row, col, { extend = false } = {}) {
 }
 
 function onCellMouseDown(cell, event) {
+  if (formulaBarEditTarget.value) {
+    void commitFormulaBar({ keepFocus: false })
+  }
   if (editingCell.value && (editingCell.value.row !== cell.row || editingCell.value.col !== cell.col)) {
     void commitInlineEdit()
   }
@@ -705,13 +753,20 @@ async function applyCellMutation(sheet, row, col, nextValue, { recordUndo = true
     pendingEdits.value = nextPending
   }
 
-  await reevaluateDependentPendingFormulas(sheet)
+  await reevaluateDependentPendingFormulas()
   syncFormulaBarFromActiveCell()
 }
 
-async function reevaluateDependentPendingFormulas(sheet) {
+async function reevaluateDependentPendingFormulas() {
   const entries = [...pendingEdits.value.entries()].filter(([, entry]) => isFormulaInput(entry.value))
-  if (!entries.length && evaluatedDiskFormulas.value.size === 0) return
+  const hasAnyPending = pendingEdits.value.size > 0
+  if (!hasAnyPending) {
+    if (liveFormulaOverrides.value.size > 0) {
+      liveFormulaOverrides.value = new Map()
+    }
+    if (evaluatedDiskFormulas.value.size === 0) return
+  }
+
   const evaluator = await getFormulaEvaluator()
   if (entries.length) {
     const nextPending = new Map(pendingEdits.value)
@@ -721,25 +776,38 @@ async function reevaluateDependentPendingFormulas(sheet) {
     }
     pendingEdits.value = nextPending
   }
-  const cache = getSheetCache(sheet)
-  if (cache) {
+
+  const nextLive = new Map()
+  const nextUncached = new Map(evaluatedDiskFormulas.value)
+  for (const [sheetName, cache] of sheetCaches.value.entries()) {
     const formulaCells = [...cache.cells.values()].filter((c) => c.formula)
-    if (formulaCells.length) {
-      const nextDisk = new Map(evaluatedDiskFormulas.value)
-      for (const cell of formulaCells) {
-        const res = await evaluator.evaluate(cell.formula, { row: cell.row, col: cell.col, sheet })
-        nextDisk.set(`${sheet}!${cell.row},${cell.col}`, res.displayValue)
+    for (const cell of formulaCells) {
+      const res = await evaluator.evaluate(cell.formula, { row: cell.row, col: cell.col, sheet: sheetName })
+      if (!shouldOverrideFormulaDisplay(cell, res)) continue
+      const key = `${sheetName}!${cell.row},${cell.col}`
+      if (hasAnyPending) {
+        nextLive.set(key, res.displayValue)
       }
-      evaluatedDiskFormulas.value = nextDisk
+      if (!cell.displayValue) {
+        nextUncached.set(key, res.displayValue)
+      }
     }
   }
+  liveFormulaOverrides.value = nextLive
+  evaluatedDiskFormulas.value = nextUncached
 }
 
-async function commitInlineEdit() {
-  if (!editingCell.value) return
+function enqueueCommit(promise) {
+  const next = activeCommitPromise.catch(() => {}).then(() => promise)
+  activeCommitPromise = next
+  return next
+}
+
+function commitInlineEdit() {
+  if (!editingCell.value) return activeCommitPromise
   const { sheet, row, col, draft } = editingCell.value
   editingCell.value = null
-  await applyCellMutation(sheet, row, col, draft)
+  return enqueueCommit(applyCellMutation(sheet, row, col, draft))
 }
 
 function cancelInlineEdit() {
@@ -747,9 +815,47 @@ function cancelInlineEdit() {
   syncFormulaBarFromActiveCell()
 }
 
-function commitFormulaBar() {
-  const { row, col } = activeCell.value
-  void applyCellMutation(activeSheet.value, row, col, formulaBarDraft.value)
+function onFormulaBarFocus() {
+  formulaBarFocused.value = true
+  formulaBarEditTarget.value = activeSheet.value
+    ? { sheet: activeSheet.value, row: activeCell.value.row, col: activeCell.value.col }
+    : null
+}
+
+function cancelFormulaBar() {
+  formulaBarCancelling = true
+  formulaBarFocused.value = false
+  formulaBarEditTarget.value = null
+  syncFormulaBarFromActiveCell()
+  window.requestAnimationFrame(() => {
+    formulaBarCancelling = false
+  })
+}
+
+function onFormulaBarBlur() {
+  formulaBarFocused.value = false
+  if (formulaBarCancelling || !formulaBarEditTarget.value) {
+    formulaBarEditTarget.value = null
+    return activeCommitPromise
+  }
+  return commitFormulaBar({ keepFocus: false })
+}
+
+function commitFormulaBar({ keepFocus = false } = {}) {
+  const target = formulaBarEditTarget.value || (
+    activeSheet.value
+      ? { sheet: activeSheet.value, row: activeCell.value.row, col: activeCell.value.col }
+      : null
+  )
+  if (keepFocus && target?.sheet) {
+    formulaBarEditTarget.value = target
+  } else {
+    formulaBarFocused.value = false
+    formulaBarEditTarget.value = null
+  }
+  if (!target?.sheet) return activeCommitPromise
+  const draft = formulaBarDraft.value
+  return enqueueCommit(applyCellMutation(target.sheet, target.row, target.col, draft))
 }
 
 async function commitInlineAndMoveDown(row, col) {
@@ -963,7 +1069,10 @@ function canUndoWrite() {
 
 function discardChanges() {
   editingCell.value = null
+  formulaBarFocused.value = false
+  formulaBarEditTarget.value = null
   pendingEdits.value = new Map()
+  liveFormulaOverrides.value = new Map()
   undoStack.value = []
   redoStack.value = []
   syncFormulaBarFromActiveCell()
@@ -971,6 +1080,10 @@ function discardChanges() {
 
 async function flushSave() {
   await commitInlineEdit()
+  if (formulaBarEditTarget.value || hasUncommittedFormulaBarEdit.value) {
+    await commitFormulaBar()
+  }
+  await activeCommitPromise
   if (!dirty.value || saving.value) return false
   saving.value = true
   loadError.value = ''
@@ -1036,6 +1149,7 @@ async function reloadFromDisk({ keepScroll = true } = {}) {
   discardChanges()
   sheetCaches.value = new Map()
   evaluatedDiskFormulas.value = new Map()
+  liveFormulaOverrides.value = new Map()
   await fetchWindow(prevSheet, 1, 1, { force: true })
   await refreshBackupAvailability()
   if (keepScroll && viewportRef.value) {
@@ -1148,10 +1262,10 @@ onBeforeUnmount(() => {
         class="sheet-formula-input"
         :placeholder="ui.officeFormulaPlaceholder"
         v-bind="testAttrs('sheet-formula-input')"
-        @focus="formulaBarFocused = true"
-        @blur="formulaBarFocused = false"
-        @keydown.enter.prevent="commitFormulaBar"
-        @keydown.esc.prevent="syncFormulaBarFromActiveCell"
+        @focus="onFormulaBarFocus"
+        @blur="onFormulaBarBlur"
+        @keydown.enter.prevent="commitFormulaBar({ keepFocus: true })"
+        @keydown.esc.prevent="cancelFormulaBar"
       />
       <span v-if="activeFormulaPreview" class="sheet-eval-chip" v-bind="testAttrs('sheet-formula-preview')">
         = {{ activeFormulaPreview }}
