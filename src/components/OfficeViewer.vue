@@ -129,7 +129,7 @@ function stripSlideQuotePrefix(quote) {
   )
 }
 
-function findPptxSearchHits(viewer, query) {
+function findPptxSearchHits(viewer, query, targetSlideIndex = -1) {
   if (!viewer?.searchText || !query || query.length < 3) return []
   const candidates = [query]
   if (query.length > 48) {
@@ -139,8 +139,12 @@ function findPptxSearchHits(viewer, query) {
   }
   for (const candidate of candidates) {
     try {
-      const hits = viewer.searchText(candidate)
-      if (Array.isArray(hits) && hits.length > 0) return hits
+      const rawHits = viewer.searchText(candidate)
+      if (!Array.isArray(rawHits) || rawHits.length === 0) continue
+      const scopedHits = targetSlideIndex >= 0
+        ? rawHits.filter((hit) => hit?.slideIndex === targetSlideIndex)
+        : rawHits
+      if (scopedHits.length > 0) return scopedHits
     } catch {
       // Ignore query edge cases and continue to fallback.
     }
@@ -156,10 +160,9 @@ async function applyPptxCitation(citation) {
   const targetSlideIndex = pageNum > 0 ? pageNum - 1 : -1
   const query = stripSlideQuotePrefix(citation?.quote || '')
 
-  let hits = findPptxSearchHits(pptxViewer, query)
-  if (targetSlideIndex >= 0 && hits.length > 0) {
-    const sameSlide = hits.filter((hit) => hit?.slideIndex === targetSlideIndex)
-    if (sameSlide.length > 0) hits = sameSlide
+  let hits = findPptxSearchHits(pptxViewer, query, targetSlideIndex)
+  if (targetSlideIndex >= 0) {
+    hits = hits.filter((hit) => hit?.slideIndex === targetSlideIndex)
   }
 
   if (hits.length > 0 && typeof pptxViewer.highlightSearchResult === 'function') {
