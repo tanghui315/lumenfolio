@@ -53,7 +53,6 @@ docs/
 docs/*
 !docs/assets/
 docs/assets/*
-!docs/assets/lumenfolio-demo.gif
 !docs/assets/lumenfolio-translation-split.png
 !docs/assets/lumenfolio-rag-chat.png
 !docs/assets/lumenfolio-technical-architecture.png
@@ -61,7 +60,6 @@ docs/assets/*
 !docs/assets/lumenfolio-trending-papers.png
 !docs/assets/lumenfolio-multimodal-image-composer.png
 !docs/assets/lumenfolio-multimodal-image-answer.png
-!docs/knowledge_base_pivot_plan.md
 !docs/mockups/
 !docs/mockups/**
 sotarium-api/src/sotarium_api.egg-info

@@ -1662,7 +1662,7 @@ onBeforeUnmount(() => {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: var(--bg-base, var(--bg-panel));
+  background: var(--surface-1);
   outline: none;
 }
 
@@ -1672,28 +1672,28 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
   padding: 6px 12px;
-  border-bottom: 1px solid var(--line-soft);
-  background: rgba(255, 255, 255, 0.02);
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-wash);
   flex-wrap: wrap;
 }
 
 .sheet-address-box {
   min-width: 68px;
   padding: 3px 8px;
-  border-radius: 6px;
-  border: 1px solid var(--line-soft);
-  background: var(--bg-panel);
-  color: var(--text-primary);
-  font-family: 'SF Mono', Menlo, Monaco, monospace;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--surface-1);
+  color: var(--ink);
+  font-family: var(--font-mono);
   font-size: 12px;
   text-align: center;
 }
 
 .sheet-fx-badge {
-  font-family: 'SF Mono', Menlo, Monaco, monospace;
+  font-family: var(--font-mono);
   font-size: 12px;
   font-style: italic;
-  color: var(--accent);
+  color: var(--accent-ink);
 }
 
 .sheet-formula-input {
@@ -1701,11 +1701,11 @@ onBeforeUnmount(() => {
   min-width: 140px;
   height: 28px;
   padding: 0 9px;
-  border-radius: 6px;
-  border: 1px solid var(--line-soft);
-  background: var(--bg-panel);
-  color: var(--text-primary);
-  font-family: 'SF Mono', Menlo, Monaco, monospace;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--surface-field);
+  color: var(--ink);
+  font-family: var(--font-mono);
   font-size: 12px;
   outline: none;
 }
@@ -1716,11 +1716,11 @@ onBeforeUnmount(() => {
 
 .sheet-eval-chip {
   padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--accent-soft);
-  color: var(--accent);
+  border-radius: var(--r-pill);
+  background: var(--accent-tint);
+  color: var(--accent-ink);
   font-size: 11.5px;
-  font-family: 'SF Mono', Menlo, Monaco, monospace;
+  font-family: var(--font-mono);
 }
 
 .sheet-top-actions {
@@ -1734,10 +1734,10 @@ onBeforeUnmount(() => {
   width: 130px;
   height: 28px;
   padding: 0 8px;
-  border-radius: 6px;
-  border: 1px solid var(--line-soft);
-  background: var(--bg-panel);
-  color: var(--text-primary);
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--surface-field);
+  color: var(--ink);
   font-size: 12px;
   outline: none;
 }
@@ -1745,18 +1745,18 @@ onBeforeUnmount(() => {
 .sheet-mini-btn {
   height: 28px;
   padding: 0 9px;
-  border-radius: 6px;
-  border: 1px solid var(--line-soft);
-  background: rgba(255, 255, 255, 0.04);
-  color: var(--text-secondary);
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--surface-hover);
+  color: var(--ink-2);
   font-size: 11.5px;
   cursor: pointer;
   white-space: nowrap;
 }
 
 .sheet-mini-btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.1);
-  color: var(--text-primary);
+  background: var(--surface-hover-strong);
+  color: var(--ink);
 }
 
 .sheet-mini-btn:disabled {
@@ -1766,16 +1766,16 @@ onBeforeUnmount(() => {
 
 .sheet-mini-btn.active,
 .sheet-mini-btn.primary.highlight {
-  border-color: rgba(106, 169, 255, 0.55);
-  background: rgba(106, 169, 255, 0.2);
-  color: var(--text-primary);
+  border-color: var(--accent-line);
+  background: var(--accent-tint);
+  color: var(--ink);
 }
 
 .sheet-view-banner {
   padding: 4px 12px;
-  border-bottom: 1px solid rgba(106, 169, 255, 0.25);
-  background: rgba(106, 169, 255, 0.08);
-  color: var(--accent);
+  border-bottom: 1px solid var(--accent-line);
+  background: var(--accent-tint);
+  color: var(--accent-ink);
   font-size: 11.5px;
 }
 
@@ -1784,13 +1784,13 @@ onBeforeUnmount(() => {
   margin: 0;
   padding: 8px 14px;
   font-size: 12.5px;
-  color: var(--text-muted);
+  color: var(--ink-3);
 }
 
 .sheet-error {
-  color: #fca5a5;
-  background: rgba(248, 113, 113, 0.08);
-  border-bottom: 1px solid rgba(248, 113, 113, 0.25);
+  color: var(--danger);
+  background: var(--danger-tint);
+  border-bottom: 1px solid var(--danger-line);
 }
 
 .sheet-viewport {
@@ -1810,9 +1810,9 @@ onBeforeUnmount(() => {
   top: 0;
   left: 0;
   z-index: 4;
-  background: var(--bg-panel);
-  border-right: 1px solid var(--line-soft);
-  border-bottom: 1px solid var(--line-soft);
+  background: var(--surface-1);
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
 }
 
 .sheet-colhead-layer {
@@ -1830,18 +1830,18 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   padding: 0 6px;
-  background: var(--bg-panel);
-  border-right: 1px solid var(--line-soft);
-  border-bottom: 1px solid var(--line-soft);
-  color: var(--text-muted);
+  background: var(--surface-1);
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  color: var(--ink-3);
   font-size: 11px;
-  font-weight: 600;
+  font-weight: var(--w-strong);
 }
 
 .sheet-colhead.active,
 .sheet-colhead.sorted {
-  color: var(--text-primary);
-  background: rgba(106, 169, 255, 0.1);
+  color: var(--ink);
+  background: var(--accent-tint);
 }
 
 .sheet-col-sort-btn {
@@ -1870,22 +1870,22 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: var(--bg-panel);
-  border-right: 1px solid var(--line-soft);
-  border-bottom: 1px solid var(--line-soft);
-  color: var(--text-muted);
+  background: var(--surface-1);
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  color: var(--ink-3);
   font-size: 11px;
-  font-weight: 600;
+  font-weight: var(--w-strong);
 }
 
 .sheet-rowhead.active {
-  color: var(--text-primary);
-  background: rgba(106, 169, 255, 0.1);
+  color: var(--ink);
+  background: var(--accent-tint);
 }
 
 .sheet-rowhead.cited {
-  color: #fde68a;
-  background: rgba(240, 181, 74, 0.22);
+  color: var(--warning);
+  background: var(--warning-tint);
 }
 
 .sheet-cells-layer {
@@ -1897,17 +1897,17 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   padding: 0 7px;
-  border-right: 1px solid var(--line-soft);
-  border-bottom: 1px solid var(--line-soft);
-  background: var(--bg-app);
-  color: var(--text-primary);
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-0);
+  color: var(--ink);
   font-size: 12.5px;
   overflow: hidden;
   cursor: cell;
 }
 
 .sheet-cell.bold {
-  font-weight: 700;
+  font-weight: var(--w-strong);
 }
 
 .sheet-cell.italic {
@@ -1915,15 +1915,15 @@ onBeforeUnmount(() => {
 }
 
 .sheet-cell.formula {
-  color: #bfdbfe;
+  color: var(--accent-ink);
 }
 
 .sheet-cell.dirty {
-  background: rgba(251, 191, 36, 0.1);
+  background: var(--warning-tint);
 }
 
 .sheet-cell.selected {
-  background: rgba(106, 169, 255, 0.12);
+  background: var(--accent-tint);
 }
 
 .sheet-cell.active {
@@ -1932,8 +1932,8 @@ onBeforeUnmount(() => {
 }
 
 .sheet-cell.is-cited {
-  background: rgba(240, 181, 74, 0.18);
-  box-shadow: inset 0 0 0 1.5px rgba(240, 181, 74, 0.55);
+  background: var(--warning-tint);
+  box-shadow: inset 0 0 0 1px var(--warning-line);
   animation: office-sheet-cite-pulse 1.1s ease-out 1;
 }
 
@@ -1949,9 +1949,9 @@ onBeforeUnmount(() => {
   height: 100%;
   border: none;
   outline: none;
-  background: var(--bg-panel);
-  color: var(--text-primary);
-  font-family: 'SF Mono', Menlo, Monaco, monospace;
+  background: var(--surface-field);
+  color: var(--ink);
+  font-family: var(--font-mono);
   font-size: 12px;
   padding: 0;
 }
@@ -1963,8 +1963,8 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 10px;
   padding: 6px 12px;
-  border-top: 1px solid var(--line-soft);
-  background: var(--bg-panel);
+  border-top: 1px solid var(--line);
+  background: var(--surface-1);
 }
 
 .sheet-tabs-list {
@@ -1977,25 +1977,25 @@ onBeforeUnmount(() => {
 
 .sheet-tab {
   padding: 4px 10px;
-  border-radius: 6px;
+  border-radius: var(--r-sm);
   border: 1px solid transparent;
   background: transparent;
-  color: var(--text-secondary);
+  color: var(--ink-2);
   font-size: 12px;
   cursor: pointer;
   white-space: nowrap;
 }
 
 .sheet-tab:hover {
-  background: rgba(255, 255, 255, 0.06);
-  color: var(--text-primary);
+  background: var(--surface-hover);
+  color: var(--ink);
 }
 
 .sheet-tab.active {
-  border-color: rgba(106, 169, 255, 0.45);
-  background: rgba(106, 169, 255, 0.16);
-  color: var(--text-primary);
-  font-weight: 600;
+  border-color: var(--accent-line);
+  background: var(--accent-tint);
+  color: var(--ink);
+  font-weight: var(--w-strong);
 }
 
 .sheet-tabs-meta {
@@ -2003,13 +2003,13 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 10px;
   flex: 0 0 auto;
-  color: var(--text-muted);
+  color: var(--ink-3);
   font-size: 11.5px;
 }
 
 @keyframes office-sheet-cite-pulse {
   0% {
-    background: rgba(240, 181, 74, 0.55);
+    background: var(--warning);
   }
 }
 

@@ -18,6 +18,7 @@ import { messages } from './i18n'
 import { normalizeLinkedBlockHover } from './translationLinking'
 import { usePersistedRef, readPersisted, writePersisted } from './persistedState'
 import { testAttrs } from './testAttrs'
+import { themePreference, setThemePreference } from './theme'
 
 const UNCONFIGURED_CHAT_MODEL_ID = 'unconfigured-model'
 const ASSISTANT_STREAM_DRAIN_MS = 35
@@ -44,6 +45,13 @@ const WorkspaceSidebar = defineAsyncComponent({
   loader: () => import('./components/WorkspaceSidebar.vue'),
   loadingComponent: AsyncPanelLoading,
   delay: 80,
+  timeout: ASYNC_COMPONENT_TIMEOUT_MS,
+})
+// Async with no loading component: the palette opens on a keystroke, and a
+// spinner flashing in the middle of the screen would be worse than the ~1 frame
+// the chunk takes to arrive.
+const CommandPalette = defineAsyncComponent({
+  loader: () => import('./components/CommandPalette.vue'),
   timeout: ASYNC_COMPONENT_TIMEOUT_MS,
 })
 const ReaderPane = defineAsyncComponent({
@@ -134,7 +142,7 @@ const filter = ref('')
 const selectedDocId = ref('')
 // IDE-style document tabs: an ordered working set of opened documents, layered on
 // top of selectedDocId (the active tab). Restored (filtered to still-existing docs)
-// in loadLastWorkspace. See docs/lumenfolio_chat_cross_document_mention_plan.md §13.
+// in loadLastWorkspace.
 const openTabs = ref([])
 // Carries a citation across a cross-document jump: openTab() changes selectedDocId,
 // which triggers watch(selectedDocument) that resets activePage to the doc's saved
@@ -183,6 +191,85 @@ const trendingEnabled = usePersistedRef('trendingEnabled', true)
 const vaultDir = ref('')
 const vaultBusy = ref(false)
 const vaultStatus = ref('')
+
+// Knowledge API: a resident local MCP endpoint external harnesses can query.
+// Off by default — while it runs, any process on this machine holding the token
+// can read the whole library without going through the app.
+const knowledgeApi = ref({
+  enabled: false,
+  port: 37650,
+  token: '',
+  url: '',
+  running: false,
+  error: '',
+})
+const knowledgeApiBusy = ref(false)
+const knowledgeApiTokenVisible = ref(false)
+
+// Masked by default so the token does not sit in plain sight during a screen
+// share; the copy buttons work regardless of whether it is revealed.
+const knowledgeApiTokenDisplay = computed(() => {
+  const token = knowledgeApi.value.token || ''
+  if (!token) return ''
+  return knowledgeApiTokenVisible.value ? token : `${token.slice(0, 4)}${'•'.repeat(12)}`
+})
+
+const knowledgeApiUrl = computed(() => (
+  knowledgeApi.value.url || `http://127.0.0.1:${knowledgeApi.value.port}/mcp`
+))
+
+// Ready-to-paste registration for the two harnesses most likely to be used.
+const knowledgeApiClaudeCommand = computed(() => (
+  `claude mcp add --transport http lumenfolio ${knowledgeApiUrl.value}`
+  + ` --header "Authorization: Bearer ${knowledgeApi.value.token}"`
+))
+const knowledgeApiCodexCommand = computed(() => (
+  `codex mcp add lumenfolio --url ${knowledgeApiUrl.value}`
+  + ` --bearer-token "${knowledgeApi.value.token}"`
+))
+
+async function loadKnowledgeApi() {
+  try {
+    knowledgeApi.value = await invoke('load_knowledge_api_settings')
+  } catch (err) {
+    console.warn('load_knowledge_api_settings failed', err)
+  }
+}
+
+async function saveKnowledgeApi() {
+  knowledgeApiBusy.value = true
+  try {
+    knowledgeApi.value = await invoke('save_knowledge_api_settings', {
+      enabled: knowledgeApi.value.enabled,
+      port: Number(knowledgeApi.value.port) || 37650,
+    })
+  } catch (err) {
+    knowledgeApi.value.error = err?.message || String(err)
+  } finally {
+    knowledgeApiBusy.value = false
+  }
+}
+
+async function rotateKnowledgeApiToken() {
+  knowledgeApiBusy.value = true
+  try {
+    knowledgeApi.value = await invoke('rotate_knowledge_api_token')
+    showToast(ui.value.knowledgeApiRotated || 'New token issued')
+  } catch (err) {
+    knowledgeApi.value.error = err?.message || String(err)
+  } finally {
+    knowledgeApiBusy.value = false
+  }
+}
+
+async function copyText(text, message) {
+  try {
+    await navigator.clipboard?.writeText(text)
+    showToast(message)
+  } catch (err) {
+    console.warn('clipboard write failed', err)
+  }
+}
 
 // Database snapshots. Notes are already safe as .md; this covers what is left —
 // collections, chat history, settings — none of which can be regenerated.
@@ -410,6 +497,14 @@ const modelProviders = ref([])
 const editableProviders = ref([])
 const selectedProviderEditKey = ref('')
 const settingsOpen = ref(false)
+const paletteOpen = ref(false)
+// Order is deliberate: the default sits last so the row reads
+// least-committal → most-committal rather than putting "system" in the middle.
+const themeChoices = computed(() => [
+  { id: 'system', label: ui.value.appearanceSystem },
+  { id: 'light', label: ui.value.appearanceLight },
+  { id: 'dark', label: ui.value.appearanceDark },
+])
 const settingsSection = usePersistedRef('settingsSection', 'chat')
 // Locally-installed agent CLIs (Codex / Claude Code) offered as zero-config chat
 // providers. P0: detection + status only. [{ kind, label, installed, version, path, installUrl }]
@@ -1823,6 +1918,7 @@ async function openSettings() {
   await loadVaultSettings()
   await loadDeliverablesSettings()
   await loadBackupSettings()
+  await loadKnowledgeApi()
   await loadTranslationSettings()
   initializeEditableProviders()
 }
@@ -2108,6 +2204,8 @@ async function selectDoc(docId) {
   if (!(await openTab(docId))) return false
   trendingView.value = false
   graphView.value = false
+  const doc = allDocs.value.find((item) => item.id === docId)
+  if (doc) selectedCollectionId.value = doc.collectionId ?? null
   // Explicit selection (sidebar / tab) retargets the active conversation's focus
   // to the chosen document, so "Focus" tracks what you're reading. Citation jumps
   // go through openTab() directly (handleCitationClick) and intentionally keep the
@@ -2228,6 +2326,32 @@ function openGraphView() {
   if (graphStatus.value === 'idle' || graphStatus.value === 'failed') {
     fetchKnowledgeGraph()
   }
+}
+
+// The palette's action list. Built here rather than inside the component so the
+// component stays a renderer — and so an action that is switched off (trending,
+// knowledge graph) simply isn't offered instead of failing silently when run.
+const paletteActions = computed(() => {
+  const list = [
+    { id: 'home', label: ui.value.commandActionHome, hint: '' },
+    { id: 'new-note', label: ui.value.commandActionNewNote, hint: '' },
+  ]
+  if (knowledgeEnabled.value) {
+    list.push({ id: 'graph', label: ui.value.commandActionGraph, hint: '' })
+  }
+  if (trendingEnabled.value) {
+    list.push({ id: 'trending', label: ui.value.commandActionTrending, hint: '' })
+  }
+  list.push({ id: 'settings', label: ui.value.commandActionSettings, hint: '' })
+  return list
+})
+
+function runPaletteAction(id) {
+  if (id === 'home') goHome()
+  else if (id === 'new-note') handleCreateNote()
+  else if (id === 'graph') openGraphView()
+  else if (id === 'trending') handleOpenTrending()
+  else if (id === 'settings') openSettings()
 }
 
 async function handleOpenTrending() {
@@ -2520,32 +2644,57 @@ async function handleClearUnfiled() {
 // (the single writer) rather than written to the database, so it can never race the
 // autosave. Requires the proposal's note to be the one on screen: applying to a
 // document the user isn't looking at would be an invisible edit.
+/* NoteEditor is a lazily-loaded async component, so after selecting the note its
+   chunk still has to download, mount, and register this ref. A single nextTick()
+   never wins that race from a cold start — which is exactly the case where the
+   user reaches for Apply, having just reopened the app with no note open — so it
+   reported "open the note" for a note it had just opened. Poll by frame instead,
+   with a ceiling so a document that will never mount an editor still fails. */
+const NOTE_EDITOR_WAIT_MS = 5000
+
+async function waitForNoteEditor() {
+  const deadline = Date.now() + NOTE_EDITOR_WAIT_MS
+  while (Date.now() < deadline) {
+    if (noteEditorRef.value?.applyProposal) return noteEditorRef.value
+    await new Promise((resolve) => requestAnimationFrame(resolve))
+  }
+  return null
+}
+
 async function handleApplyNoteEdit(proposal = {}) {
-  let applied = false
-  try {
-    const { documentId } = proposal
-    if (documentId && documentId !== selectedDocId.value) {
-      const switched = await selectDoc(documentId)
-      if (!switched) return
-      await nextTick()
-    }
-    const editor = noteEditorRef.value
-    if (!editor?.applyProposal) {
-      workspaceError.value = ui.value.proposedEditNeedsNote || 'Open the note to apply this edit.'
+  const { documentId, onResult } = proposal
+  const target = documentId ? allDocs.value.find((doc) => doc.id === documentId) : selectedDocument.value
+  // Bail before the wait when the target cannot host an editor at all — spending
+  // five seconds to reach the same conclusion helps nobody.
+  if (documentId && target && !isEditableSourceDoc(target)) {
+    workspaceError.value = ui.value.proposedEditNeedsNote || 'Open the note to apply this edit.'
+    onResult?.(false)
+    return
+  }
+  if (documentId && documentId !== selectedDocId.value) {
+    const switched = await selectDoc(documentId)
+    if (!switched) {
+      onResult?.(false)
       return
     }
-    try {
-      await editor.applyProposal(proposal)
-      workspaceError.value = ''
-      applied = true
-    } catch (err) {
-      // A precise edit refused to apply because the note moved on under it. Say so
-      // rather than falling back to a whole-note overwrite, which is exactly the
-      // silent data loss precise edits exist to prevent.
-      workspaceError.value = err?.message || String(err)
-    }
-  } finally {
-    proposal?.onDone?.(applied)
+    await nextTick()
+  }
+  const editor = await waitForNoteEditor()
+  if (!editor) {
+    workspaceError.value = ui.value.proposedEditNeedsNote || 'Open the note to apply this edit.'
+    onResult?.(false)
+    return
+  }
+  try {
+    await editor.applyProposal(proposal)
+    workspaceError.value = ''
+    onResult?.(true)
+  } catch (err) {
+    // A precise edit refused to apply because the note moved on under it. Say so
+    // rather than falling back to a whole-note overwrite, which is exactly the
+    // silent data loss precise edits exist to prevent.
+    workspaceError.value = err?.message || String(err)
+    onResult?.(false)
   }
 }
 
@@ -5894,6 +6043,11 @@ onBeforeUnmount(() => {
 // ESC exits the full-screen global knowledge graph back to the reader. Guarded
 // to graph-open so it never swallows ESC from inputs/other views.
 function handleGlobalKeydown(event) {
+  if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 'k') {
+    event.preventDefault()
+    paletteOpen.value = !paletteOpen.value
+    return
+  }
   if (event.key === 'Escape' && graphView.value) {
     handleCloseGraph()
   }
@@ -6097,7 +6251,6 @@ onMounted(() => {
       :roots="workspace.roots"
       :collections="collections"
       :documents="allDocs"
-      :selected-collection-id="selectedCollectionId"
       :home-active="conversationCentered"
       :selected-doc-id="selectedDocId"
       :selected-doc="selectedDocument"
@@ -6220,7 +6373,8 @@ onMounted(() => {
     </div>
 
     <div v-else-if="!showTrending && !showGraph && !conversationCentered" class="reader-column">
-    <ReaderPane
+    <KeepAlive>
+      <ReaderPane
       :key="`${selectedDocument.id}:${viewerReloadKey}`"
       :document="selectedDocument"
       :translation-languages="translationLanguages"
@@ -6278,6 +6432,7 @@ onMounted(() => {
         />
       </template>
     </ReaderPane>
+    </KeepAlive>
     </div>
 
     <div v-if="!rightCollapsed && !conversationCentered" class="drag-handle" @mousedown.prevent="startResize" />
@@ -6643,6 +6798,17 @@ onMounted(() => {
       </section>
     </div>
 
+    <CommandPalette
+      v-if="paletteOpen"
+      :open="paletteOpen"
+      :documents="allDocs"
+      :actions="paletteActions"
+      :ui="ui"
+      @close="paletteOpen = false"
+      @run-action="runPaletteAction"
+      @open-doc="selectDoc"
+    />
+
     <div v-if="settingsOpen" class="settings-backdrop" @click.self="closeSettings">
       <section class="settings-modal" role="dialog" aria-modal="true" :aria-label="ui.modelSettings">
         <div class="settings-head">
@@ -6695,6 +6861,60 @@ onMounted(() => {
 
           <div v-if="settingsSection === 'general'" class="settings-panel settings-body">
             <div class="settings-section-title full">{{ ui.generalNav }}</div>
+
+            <!-- A segmented control rather than a <select>: there are exactly
+                 three choices, all worth seeing at once, and appearance is the
+                 one setting where the result is visible the instant you pick. -->
+            <div class="settings-field full">
+              <span>{{ ui.appearance }}</span>
+              <div class="theme-choice" role="radiogroup" :aria-label="ui.appearance">
+                <button
+                  v-for="option in themeChoices"
+                  :key="option.id"
+                  type="button"
+                  role="radio"
+                  class="theme-choice-btn"
+                  :class="{ active: themePreference === option.id }"
+                  :aria-checked="themePreference === option.id"
+                  @click="setThemePreference(option.id)"
+                >
+                  <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <template v-if="option.id === 'dark'">
+                      <path
+                        d="M13 9.6A5.4 5.4 0 0 1 6.4 3a5.5 5.5 0 1 0 6.6 6.6Z"
+                        stroke="currentColor"
+                        stroke-width="1.4"
+                        stroke-linejoin="round"
+                      />
+                    </template>
+                    <template v-else-if="option.id === 'light'">
+                      <circle cx="8" cy="8" r="3" stroke="currentColor" stroke-width="1.4" />
+                      <path
+                        d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"
+                        stroke="currentColor"
+                        stroke-width="1.4"
+                        stroke-linecap="round"
+                      />
+                    </template>
+                    <template v-else>
+                      <rect
+                        x="1.8"
+                        y="3"
+                        width="12.4"
+                        height="8.4"
+                        rx="1.4"
+                        stroke="currentColor"
+                        stroke-width="1.4"
+                      />
+                      <path d="M5.5 13.6h5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+                    </template>
+                  </svg>
+                  {{ option.label }}
+                </button>
+              </div>
+            </div>
+            <div class="settings-note full">{{ ui.appearanceHint }}</div>
+
             <label class="settings-field full">
               <span>{{ ui.interfaceLanguage }}</span>
               <select v-model="locale">
@@ -6819,6 +7039,58 @@ onMounted(() => {
                 </button>
               </li>
             </ul>
+
+            <!-- Knowledge API: expose the library to external MCP harnesses. -->
+            <label class="settings-field full settings-toggle">
+              <input v-model="knowledgeApi.enabled" type="checkbox" :disabled="knowledgeApiBusy" @change="saveKnowledgeApi" />
+              <span>{{ ui.knowledgeApi }}</span>
+            </label>
+            <div class="settings-note full">{{ ui.knowledgeApiHint }}</div>
+            <div class="settings-note full knowledge-api-warning">⚠️ {{ ui.knowledgeApiWarning }}</div>
+
+            <template v-if="knowledgeApi.enabled">
+              <div class="settings-field full">
+                <div class="vault-row">
+                  <label class="backup-keep">
+                    {{ ui.knowledgeApiPort }}
+                    <input v-model.number="knowledgeApi.port" type="number" min="1024" max="65535" :disabled="knowledgeApiBusy" @change="saveKnowledgeApi" />
+                  </label>
+                  <span :class="['api-status', knowledgeApi.running ? 'is-up' : 'is-down']">
+                    {{ knowledgeApi.running ? `${ui.knowledgeApiRunning} · ${knowledgeApi.url}` : ui.knowledgeApiStopped }}
+                  </span>
+                </div>
+              </div>
+              <div v-if="knowledgeApi.error" class="settings-note full knowledge-api-error">{{ knowledgeApi.error }}</div>
+
+              <div class="settings-field full">
+                <span class="settings-label">{{ ui.knowledgeApiToken }}</span>
+                <div class="vault-row">
+                  <code class="api-token">{{ knowledgeApiTokenDisplay }}</code>
+                  <button type="button" class="settings-btn" @click="knowledgeApiTokenVisible = !knowledgeApiTokenVisible">
+                    {{ knowledgeApiTokenVisible ? ui.hide : ui.show }}
+                  </button>
+                  <button type="button" class="settings-btn" @click="copyText(knowledgeApi.token, ui.knowledgeApiCopied)">
+                    {{ ui.copy }}
+                  </button>
+                  <button type="button" class="settings-btn" :disabled="knowledgeApiBusy" @click="rotateKnowledgeApiToken">
+                    {{ ui.knowledgeApiRotate }}
+                  </button>
+                </div>
+              </div>
+              <div class="settings-note full">{{ ui.knowledgeApiRotateHint }}</div>
+
+              <div class="settings-field full">
+                <span class="settings-label">{{ ui.knowledgeApiConnect }}</span>
+                <div class="vault-row">
+                  <button type="button" class="settings-btn" @click="copyText(knowledgeApiClaudeCommand, ui.knowledgeApiCopied)">
+                    {{ ui.knowledgeApiCopyClaude }}
+                  </button>
+                  <button type="button" class="settings-btn" @click="copyText(knowledgeApiCodexCommand, ui.knowledgeApiCopied)">
+                    {{ ui.knowledgeApiCopyCodex }}
+                  </button>
+                </div>
+              </div>
+            </template>
           </div>
 
           <div v-if="settingsSection === 'chat'" class="settings-panel provider-settings-panel">
@@ -7242,7 +7514,7 @@ onMounted(() => {
 <style scoped>
 .app-shell {
   height: 100vh;
-  background: var(--bg-app);
+  background: var(--surface-0);
   display: flex;
   overflow: hidden;
   /* Positioning context for the floating Notes drawer. */
@@ -7271,18 +7543,18 @@ onMounted(() => {
   gap: 10px;
   max-width: calc(100vw - 48px);
   padding: 8px 10px 8px 14px;
-  border: 1px solid rgba(106, 169, 255, 0.4);
-  border-radius: 999px;
-  background: rgba(29, 31, 35, 0.96);
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+  border: 1px solid var(--accent-line);
+  border-radius: var(--r-pill);
+  background: var(--surface-1);
+  box-shadow: var(--shadow-overlay);
   backdrop-filter: blur(8px);
   font-size: 13px;
-  color: var(--text-primary);
+  color: var(--ink);
 }
 
 .update-banner-icon {
   color: var(--accent);
-  font-weight: 700;
+  font-weight: var(--w-medium);
 }
 
 .update-banner-text {
@@ -7294,17 +7566,17 @@ onMounted(() => {
 .update-banner-view {
   flex-shrink: 0;
   padding: 4px 12px;
-  border: 1px solid rgba(106, 169, 255, 0.5);
-  border-radius: 999px;
-  background: rgba(106, 169, 255, 0.16);
-  color: var(--text-primary);
+  border: 1px solid var(--accent-line);
+  border-radius: var(--r-pill);
+  background: var(--accent-tint);
+  color: var(--ink);
   font-size: 12px;
-  font-weight: 600;
+  font-weight: var(--w-strong);
   cursor: pointer;
 }
 
 .update-banner-view:hover {
-  background: rgba(106, 169, 255, 0.26);
+  background: var(--accent-tint);
 }
 
 .update-banner-dismiss {
@@ -7314,17 +7586,17 @@ onMounted(() => {
   display: grid;
   place-items: center;
   border: none;
-  border-radius: 999px;
+  border-radius: var(--r-pill);
   background: transparent;
-  color: var(--text-muted);
+  color: var(--ink-3);
   font-size: 16px;
   line-height: 1;
   cursor: pointer;
 }
 
 .update-banner-dismiss:hover {
-  background: rgba(255, 255, 255, 0.08);
-  color: var(--text-primary);
+  background: var(--surface-hover-strong);
+  color: var(--ink);
 }
 
 /* Notes drawer: an absolutely-positioned wrapper that floats over the Agent
@@ -7339,7 +7611,7 @@ onMounted(() => {
   bottom: 0;
   width: 330px;
   z-index: 40;
-  box-shadow: -8px 0 24px rgba(0, 0, 0, 0.28);
+  box-shadow: var(--shadow-overlay);
 }
 
 .notes-drawer > :deep(.notes-shell) {
@@ -7349,7 +7621,7 @@ onMounted(() => {
 
 .notes-drawer-enter-active,
 .notes-drawer-leave-active {
-  transition: transform 0.22s ease, opacity 0.22s ease;
+  transition: transform var(--dur-slow) var(--ease), opacity var(--dur-slow) var(--ease);
 }
 
 .notes-drawer-enter-from,
@@ -7364,15 +7636,15 @@ onMounted(() => {
   flex: 1;
   position: relative;
   overflow: hidden;
-  background: var(--bg-panel);
+  background: var(--surface-1);
 }
 
 .async-panel-loading::before {
   content: "";
   position: absolute;
   inset: 18px;
-  border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.06);
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
   background:
     linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.055), transparent),
     rgba(255, 255, 255, 0.025);
@@ -7397,10 +7669,10 @@ onMounted(() => {
   margin-right: -12px;
   align-self: flex-start;
   margin-top: 5px;
-  border-radius: 999px;
-  border: 1px solid var(--line-soft);
-  background: var(--bg-elevated);
-  color: var(--text-secondary);
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--ink-2);
   cursor: pointer;
   z-index: 8;
   display: grid;
@@ -7410,8 +7682,8 @@ onMounted(() => {
 }
 
 .left-collapse-btn:hover {
-  color: var(--text-primary);
-  background: rgba(255, 255, 255, 0.075);
+  color: var(--ink);
+  background: var(--surface-hover-strong);
 }
 
 .drag-handle {
@@ -7429,8 +7701,8 @@ onMounted(() => {
   top: 14px;
   bottom: 14px;
   width: 2px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.08);
+  border-radius: var(--r-pill);
+  background: var(--surface-hover-strong);
   transform: translateX(-50%);
 }
 
@@ -7442,7 +7714,7 @@ onMounted(() => {
   display: grid;
   place-items: center;
   padding: 24px;
-  background: rgba(0, 0, 0, 0.48);
+  background: var(--scrim);
 }
 
 .confirm-backdrop {
@@ -7452,10 +7724,10 @@ onMounted(() => {
 .confirm-modal {
   width: min(430px, 100%);
   overflow: hidden;
-  border: 1px solid var(--line-soft);
-  border-radius: 14px;
-  background: #202329;
-  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.4);
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background: var(--surface-2);
+  box-shadow: var(--shadow-overlay);
 }
 
 .confirm-head,
@@ -7468,22 +7740,22 @@ onMounted(() => {
 }
 
 .confirm-head {
-  border-bottom: 1px solid var(--line-soft);
+  border-bottom: 1px solid var(--line);
 }
 
 .confirm-title {
-  color: var(--text-primary);
+  color: var(--ink);
   font-size: 15px;
-  font-weight: 760;
+  font-weight: var(--w-strong);
 }
 
 .confirm-close {
   width: 30px;
   height: 30px;
-  border-radius: 999px;
-  border: 1px solid var(--line-soft);
-  background: rgba(255, 255, 255, 0.04);
-  color: var(--text-secondary);
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line);
+  background: var(--surface-wash);
+  color: var(--ink-2);
   cursor: pointer;
   font-size: 18px;
 }
@@ -7495,7 +7767,7 @@ onMounted(() => {
 
 .confirm-body {
   padding: 18px;
-  color: var(--text-secondary);
+  color: var(--ink-2);
   font-size: 13px;
   line-height: 1.55;
 }
@@ -7507,12 +7779,12 @@ onMounted(() => {
 .confirm-target {
   margin-top: 14px;
   padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.07);
-  background: rgba(255, 255, 255, 0.035);
-  color: var(--text-primary);
+  border-radius: var(--r-md);
+  border: 1px solid var(--line);
+  background: var(--surface-wash);
+  color: var(--ink);
   font-size: 12px;
-  font-weight: 700;
+  font-weight: var(--w-medium);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -7521,51 +7793,52 @@ onMounted(() => {
 .confirm-error {
   margin-top: 12px;
   padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid rgba(255, 117, 117, 0.28);
-  background: rgba(255, 89, 89, 0.1);
-  color: #ffc0c0;
+  border-radius: var(--r-md);
+  border: 1px solid var(--danger-line);
+  background: var(--danger-tint);
+  color: var(--danger);
   font-size: 12px;
 }
 
 .confirm-actions {
   justify-content: flex-end;
-  border-top: 1px solid var(--line-soft);
+  border-top: 1px solid var(--line);
 }
 
 .confirm-btn {
   min-width: 86px;
-  border: 1px solid var(--line-soft);
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.04);
-  color: var(--text-primary);
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  background: var(--surface-wash);
+  color: var(--ink);
   cursor: pointer;
   padding: 8px 13px;
-  font-weight: 700;
+  font-weight: var(--w-medium);
 }
 
 .confirm-btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--surface-hover-strong);
 }
 
 .confirm-btn.danger {
-  border-color: rgba(255, 128, 128, 0.38);
-  background: rgba(255, 91, 91, 0.15);
-  color: #ffd2d2;
+  border-color: var(--danger-line);
+  background: var(--danger-tint);
+  color: var(--danger);
 }
 
 .confirm-btn.danger:hover:not(:disabled) {
-  background: rgba(255, 91, 91, 0.24);
+  background: var(--danger-tint);
 }
 
 .confirm-btn.primary {
-  border-color: rgba(106, 169, 255, 0.45);
-  background: var(--accent-soft);
-  color: var(--text-primary);
+  border-color: var(--accent-line);
+  background: var(--accent-tint);
+  color: var(--ink);
 }
 
 .confirm-btn.primary:hover:not(:disabled) {
-  background: rgba(106, 169, 255, 0.28);
+  border-color: var(--accent);
+  background: var(--accent-tint);
 }
 
 .confirm-btn:disabled {
@@ -7579,10 +7852,10 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  border: 1px solid var(--line-soft);
-  border-radius: 16px;
-  background: #202329;
-  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.38);
+  border: 1px solid var(--line);
+  border-radius: var(--r-xl);
+  background: var(--surface-2);
+  box-shadow: var(--shadow-overlay);
 }
 
 .settings-head,
@@ -7596,55 +7869,66 @@ onMounted(() => {
 }
 
 .settings-head {
-  border-bottom: 1px solid var(--line-soft);
+  border-bottom: 1px solid var(--line);
 }
 
 .settings-title {
   font-size: 17px;
-  font-weight: 750;
-  color: var(--text-primary);
+  font-weight: var(--w-strong);
+  color: var(--ink);
 }
 
 .settings-subtitle {
   margin-top: 4px;
   font-size: 12px;
-  color: var(--text-muted);
+  color: var(--ink-3);
 }
 
 .settings-close {
   width: 32px;
   height: 32px;
-  border-radius: 999px;
-  border: 1px solid var(--line-soft);
-  background: rgba(255, 255, 255, 0.04);
-  color: var(--text-secondary);
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line);
+  background: var(--surface-wash);
+  color: var(--ink-2);
   cursor: pointer;
   font-size: 20px;
 }
 
+/* The two columns scroll independently. Scrolling the whole layout — which is
+   what this used to do — dragged the section list off the top of the dialog
+   along with the content, and gave the dialog a single scrollbar running its
+   full height right against the rounded border. */
 .settings-layout {
   display: grid;
   grid-template-columns: 190px minmax(0, 1fr);
   flex: 1 1 auto;
   min-height: 0;
-  overflow: auto;
+  overflow: hidden;
+  /* A gutter for the panel's scrollbar. Without it the bar sits flush against
+     the dialog's rounded frame and reads as being drawn on top of the dialog
+     rather than inside its content. */
+  padding-right: 6px;
 }
 
 .settings-nav {
   padding: 16px 12px;
-  border-right: 1px solid var(--line-soft);
-  background: rgba(255, 255, 255, 0.018);
+  border-right: 1px solid var(--line);
+  background: var(--surface-wash);
   display: flex;
   flex-direction: column;
   gap: 8px;
+  /* min-height on a grid item, or the track refuses to shrink and scroll. */
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .settings-nav-item {
   width: 100%;
   border: 1px solid transparent;
-  border-radius: 10px;
+  border-radius: var(--r-md);
   background: transparent;
-  color: var(--text-secondary);
+  color: var(--ink-2);
   cursor: pointer;
   padding: 10px 12px;
   text-align: left;
@@ -7656,32 +7940,38 @@ onMounted(() => {
 }
 
 .settings-nav-item span {
-  color: var(--text-primary);
+  color: var(--ink);
   font-size: 13px;
-  font-weight: 650;
+  font-weight: var(--w-medium);
 }
 
 .settings-nav-item small {
   margin-top: 4px;
-  color: var(--text-muted);
+  color: var(--ink-3);
   font-size: 11px;
   line-height: 1.35;
 }
 
 .settings-nav-item.active {
-  border-color: rgba(106, 169, 255, 0.24);
-  background: rgba(106, 169, 255, 0.1);
+  border-color: var(--accent-line);
+  background: var(--accent-tint);
 }
 
+/* Every section (general / chat / websearch / translation) carries this class,
+   so putting the scroll here covers all four. */
 .settings-panel {
   min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .settings-body {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
-  padding: 20px;
+  /* Right padding is trimmed by the layout's 6px scrollbar gutter, so the
+     content still sits optically centred between the nav and the frame. */
+  padding: 20px 14px 20px 20px;
 }
 
 .provider-settings-panel {
@@ -7695,8 +7985,8 @@ onMounted(() => {
 .local-agents-card {
   grid-column: 1 / -1;
   padding: 14px 16px;
-  border-bottom: 1px solid var(--line-soft);
-  background: rgba(255, 255, 255, 0.015);
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-wash);
 }
 
 .local-agents-head {
@@ -7709,18 +7999,18 @@ onMounted(() => {
 
 .local-agents-recheck {
   flex-shrink: 0;
-  border: 1px solid var(--line-soft);
-  border-radius: 7px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
   background: transparent;
-  color: var(--text-secondary);
+  color: var(--ink-2);
   font-size: 12px;
   padding: 4px 10px;
   cursor: pointer;
 }
 
 .local-agents-recheck:hover:not(:disabled) {
-  color: var(--text-primary);
-  border-color: rgba(106, 169, 255, 0.4);
+  color: var(--ink);
+  border-color: var(--accent-line);
 }
 
 .local-agents-recheck:disabled {
@@ -7748,24 +8038,24 @@ onMounted(() => {
 
 .local-agent-name {
   font-size: 13px;
-  color: var(--text-primary);
+  color: var(--ink);
   min-width: 96px;
 }
 
 .local-agent-pill {
   font-size: 11px;
   padding: 2px 9px;
-  border-radius: 999px;
+  border-radius: var(--r-pill);
 }
 
 .local-agent-pill.ok {
-  color: #8fe0b0;
-  background: rgba(80, 200, 140, 0.14);
+  color: var(--success);
+  background: var(--success-tint);
 }
 
 .local-agent-pill.missing {
-  color: var(--text-muted);
-  background: rgba(255, 255, 255, 0.05);
+  color: var(--ink-3);
+  background: var(--surface-hover);
 }
 
 .local-agents-spacer {
@@ -7781,11 +8071,11 @@ onMounted(() => {
 }
 
 .local-agent-test-result.ok {
-  color: #8fe0b0;
+  color: var(--success);
 }
 
 .local-agent-test-result.missing {
-  color: #e0a08f;
+  color: var(--danger);
 }
 
 .local-agent-install {
@@ -7798,13 +8088,13 @@ onMounted(() => {
 }
 
 .local-agent-install:disabled {
-  color: var(--text-muted);
+  color: var(--ink-3);
   cursor: default;
 }
 
 .provider-list {
   padding: 18px 14px;
-  border-right: 1px solid var(--line-soft);
+  border-right: 1px solid var(--line);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -7829,10 +8119,10 @@ onMounted(() => {
   width: 30px;
   height: 30px;
   flex: 0 0 auto;
-  border-radius: 999px;
-  border: 1px solid var(--line-soft);
-  background: rgba(255, 255, 255, 0.04);
-  color: var(--text-primary);
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line);
+  background: var(--surface-wash);
+  color: var(--ink);
   cursor: pointer;
   font-size: 18px;
   line-height: 1;
@@ -7842,17 +8132,17 @@ onMounted(() => {
   position: relative;
   width: 100%;
   min-height: 72px;
-  border-radius: 12px;
-  border: 1px solid var(--line-soft);
-  background: rgba(255, 255, 255, 0.025);
-  color: var(--text-secondary);
+  border-radius: var(--r-lg);
+  border: 1px solid var(--line);
+  background: var(--surface-wash);
+  color: var(--ink-2);
   padding: 0;
   overflow: hidden;
 }
 
 .provider-list-item.active {
-  border-color: rgba(106, 169, 255, 0.34);
-  background: rgba(106, 169, 255, 0.1);
+  border-color: var(--accent-line);
+  background: var(--accent-tint);
 }
 
 .provider-list-select {
@@ -7879,36 +8169,36 @@ onMounted(() => {
 .provider-list-delete {
   border: 1px solid transparent;
   background: transparent;
-  color: var(--text-muted);
+  color: var(--ink-3);
   cursor: pointer;
 }
 
 .provider-list-default {
   min-height: 26px;
   padding: 0 7px;
-  border-radius: 999px;
+  border-radius: var(--r-pill);
   font-size: 10px;
-  font-weight: 700;
+  font-weight: var(--w-medium);
 }
 
 .provider-list-default:hover:not(:disabled) {
-  border-color: rgba(106, 169, 255, 0.28);
-  background: rgba(106, 169, 255, 0.1);
+  border-color: var(--accent-line);
+  background: var(--accent-tint);
   color: var(--accent);
 }
 
 .provider-list-delete {
   width: 26px;
   height: 26px;
-  border-radius: 999px;
+  border-radius: var(--r-pill);
   font-size: 18px;
   line-height: 1;
 }
 
 .provider-list-delete:hover:not(:disabled) {
-  border-color: rgba(255, 179, 179, 0.26);
-  background: rgba(255, 99, 99, 0.08);
-  color: #ffb3b3;
+  border-color: var(--danger-line);
+  background: var(--danger-tint);
+  color: var(--danger);
 }
 
 .provider-list-default:disabled,
@@ -7927,14 +8217,14 @@ onMounted(() => {
 }
 
 .provider-list-name {
-  color: var(--text-primary);
+  color: var(--ink);
   font-size: 13px;
-  font-weight: 700;
+  font-weight: var(--w-medium);
 }
 
 .provider-list-meta {
   margin-top: 6px;
-  color: var(--text-muted);
+  color: var(--ink-3);
   font-size: 11px;
 }
 
@@ -7942,11 +8232,11 @@ onMounted(() => {
   display: inline-flex;
   margin-top: 8px;
   padding: 3px 7px;
-  border-radius: 999px;
-  background: rgba(106, 169, 255, 0.14);
+  border-radius: var(--r-pill);
+  background: var(--accent-tint);
   color: var(--accent);
   font-size: 10px;
-  font-weight: 700;
+  font-weight: var(--w-medium);
 }
 
 .provider-detail {
@@ -7973,10 +8263,10 @@ onMounted(() => {
 .provider-summary {
   max-width: 360px;
   min-height: 30px;
-  border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(255, 255, 255, 0.035);
-  color: var(--text-muted);
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line);
+  background: var(--surface-wash);
+  color: var(--ink-3);
   padding: 7px 10px;
   font-size: 11px;
   overflow: hidden;
@@ -7990,7 +8280,7 @@ onMounted(() => {
   gap: 14px;
   padding-bottom: 18px;
   margin-bottom: 18px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  border-bottom: 1px solid var(--line);
 }
 
 .settings-field,
@@ -8007,6 +8297,79 @@ onMounted(() => {
   grid-column: 1 / -1;
 }
 
+/* .settings-toggle was used in the template but never actually styled, so it
+   inherited .settings-field's column flex: the checkbox became a full-width
+   flex item, 840px wide, floating above its own label. It was always wrong —
+   just hard to see as a dark box on a dark panel. Under color-scheme: light the
+   platform paints a filled blue square and it is unmissable. */
+.settings-field.settings-toggle {
+  flex-direction: row;
+  align-items: center;
+  gap: var(--gap-3);
+  cursor: pointer;
+}
+
+.settings-field.settings-toggle input[type='checkbox'] {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+/* Segmented control. The track carries the hairline so the three buttons read
+   as one control rather than three loose chips. */
+.theme-choice {
+  display: inline-flex;
+  align-self: start;
+  padding: 2px;
+  gap: 2px;
+  border-radius: var(--r-md);
+  background: var(--surface-field);
+  box-shadow: var(--shadow-hairline);
+}
+
+.theme-choice-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--gap-2);
+  min-height: 28px;
+  padding: 0 var(--gap-4);
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink-2);
+  font-size: var(--fs-body);
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease);
+}
+
+.theme-choice-btn svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.theme-choice-btn:hover {
+  color: var(--ink);
+}
+
+/* The selected segment is a raised tile on the recessed track — the same
+   figure/ground trick the platform controls use, so it reads as pressed in
+   both themes without needing an accent fill. */
+.theme-choice-btn.active {
+  background: var(--surface-2);
+  color: var(--ink);
+  box-shadow: var(--shadow-btn);
+}
+
+.theme-choice-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
+}
+
 .settings-section-title.full,
 .settings-inline-actions.full,
 .model-table.full {
@@ -8016,27 +8379,27 @@ onMounted(() => {
 .settings-section-title {
   padding-top: 6px;
   margin-top: 4px;
-  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  border-top: 1px solid var(--line);
   font-size: 12px;
-  color: var(--text-secondary);
+  color: var(--ink-2);
   text-transform: uppercase;
-  letter-spacing: 0.08em;
+  letter-spacing: var(--tracking-caps);
 }
 
 .settings-field span,
 .settings-check span {
   font-size: 12px;
-  color: var(--text-secondary);
+  color: var(--ink-2);
 }
 
 .settings-field input,
 .settings-field select {
   width: 100%;
   min-height: 40px;
-  border-radius: 10px;
-  border: 1px solid var(--line-soft);
-  background: rgba(255, 255, 255, 0.05);
-  color: var(--text-primary);
+  border-radius: var(--r-md);
+  border: 1px solid var(--line);
+  background: var(--surface-hover);
+  color: var(--ink);
   padding: 0 12px;
   outline: none;
 }
@@ -8059,7 +8422,7 @@ onMounted(() => {
 
 .settings-note,
 .settings-message {
-  color: var(--text-muted);
+  color: var(--ink-3);
   font-size: 12px;
   line-height: 1.45;
 }
@@ -8076,9 +8439,9 @@ onMounted(() => {
   flex-direction: column;
   overflow-x: auto;
   overflow-y: hidden;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 12px;
-  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background: var(--surface-wash);
 }
 
 .model-table-head,
@@ -8093,8 +8456,8 @@ onMounted(() => {
 .model-table-head {
   min-height: 36px;
   padding: 0 10px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-  color: var(--text-muted);
+  border-bottom: 1px solid var(--line);
+  color: var(--ink-3);
   font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0;
@@ -8106,7 +8469,7 @@ onMounted(() => {
 }
 
 .model-row + .model-row {
-  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  border-top: 1px solid var(--line);
 }
 
 .model-default-cell,
@@ -8115,7 +8478,7 @@ onMounted(() => {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  color: var(--text-secondary);
+  color: var(--ink-2);
   font-size: 12px;
 }
 
@@ -8131,7 +8494,7 @@ onMounted(() => {
 }
 
 .model-default-cell span {
-  color: var(--text-muted);
+  color: var(--ink-3);
   font-size: 11px;
 }
 
@@ -8148,7 +8511,7 @@ onMounted(() => {
 
 .model-field-cell span {
   display: none;
-  color: var(--text-muted);
+  color: var(--ink-3);
   font-size: 11px;
 }
 
@@ -8156,17 +8519,17 @@ onMounted(() => {
   width: 100%;
   min-width: 0;
   min-height: 36px;
-  border-radius: 10px;
+  border-radius: var(--r-md);
   border: 1px solid transparent;
-  background: rgba(255, 255, 255, 0.05);
-  color: var(--text-primary);
+  background: var(--surface-hover);
+  color: var(--ink);
   padding: 0 11px;
   outline: none;
 }
 
 .model-field-cell input:focus {
-  border-color: rgba(106, 169, 255, 0.32);
-  background: rgba(255, 255, 255, 0.07);
+  border-color: var(--accent-line);
+  background: var(--surface-hover-strong);
 }
 
 .model-capability-cell {
@@ -8178,10 +8541,10 @@ onMounted(() => {
 
 .capability-chip {
   min-height: 26px;
-  border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(255, 255, 255, 0.04);
-  color: var(--text-secondary);
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line);
+  background: var(--surface-wash);
+  color: var(--ink-2);
   cursor: pointer;
   padding: 0 8px;
   font-size: 11px;
@@ -8193,31 +8556,31 @@ onMounted(() => {
   display: inline-flex;
   align-items: center;
   cursor: default;
-  color: var(--text-muted);
+  color: var(--ink-3);
 }
 
 .capability-chip.active {
-  border-color: rgba(106, 169, 255, 0.36);
-  background: rgba(106, 169, 255, 0.16);
-  color: var(--text-primary);
+  border-color: var(--accent-line);
+  background: var(--accent-tint);
+  color: var(--ink);
 }
 
 .model-remove-btn {
   width: 30px;
   height: 30px;
-  border-radius: 999px;
+  border-radius: var(--r-pill);
   border: 1px solid transparent;
   background: transparent;
-  color: var(--text-muted);
+  color: var(--ink-3);
   cursor: pointer;
   font-size: 20px;
   line-height: 1;
 }
 
 .model-remove-btn:hover:not(:disabled) {
-  border-color: rgba(255, 179, 179, 0.26);
-  background: rgba(255, 99, 99, 0.08);
-  color: #ffb3b3;
+  border-color: var(--danger-line);
+  background: var(--danger-tint);
+  color: var(--danger);
 }
 
 .model-remove-btn:disabled {
@@ -8228,30 +8591,30 @@ onMounted(() => {
 .settings-message {
   margin: 12px 20px 0;
   padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid rgba(106, 169, 255, 0.24);
-  background: rgba(106, 169, 255, 0.08);
-  color: var(--text-secondary);
+  border-radius: var(--r-md);
+  border: 1px solid var(--accent-line);
+  background: var(--accent-tint);
+  color: var(--ink-2);
   flex-shrink: 0;
 }
 
 .settings-message.failed {
-  border-color: rgba(255, 179, 179, 0.28);
-  background: rgba(255, 99, 99, 0.08);
-  color: #ffb3b3;
+  border-color: var(--danger-line);
+  background: var(--danger-tint);
+  color: var(--danger);
 }
 
 .settings-actions {
   justify-content: flex-end;
-  border-top: 1px solid var(--line-soft);
+  border-top: 1px solid var(--line);
 }
 
 .settings-btn {
   min-height: 38px;
-  border-radius: 10px;
-  border: 1px solid var(--line-soft);
-  background: rgba(255, 255, 255, 0.04);
-  color: var(--text-secondary);
+  border-radius: var(--r-md);
+  border: 1px solid var(--line);
+  background: var(--surface-wash);
+  color: var(--ink-2);
   cursor: pointer;
   padding: 0 14px;
 }
@@ -8271,21 +8634,21 @@ onMounted(() => {
   min-width: 0;
   min-height: 38px;
   padding: 0 12px;
-  border-radius: 10px;
-  border: 1px solid var(--line-soft);
-  background: rgba(255, 255, 255, 0.03);
-  color: var(--text-primary);
+  border-radius: var(--r-md);
+  border: 1px solid var(--line);
+  background: var(--surface-wash);
+  color: var(--ink);
   outline: none;
   font-size: 13px;
 }
 
 .vault-input:focus {
-  border-color: rgba(106, 169, 255, 0.4);
+  border-color: var(--accent-line);
 }
 
 .vault-status {
   font-size: 12px;
-  color: var(--text-muted, var(--text-secondary));
+  color: var(--ink-3);
 }
 
 .backup-keep {
@@ -8293,16 +8656,16 @@ onMounted(() => {
   align-items: center;
   gap: 6px;
   font-size: 12px;
-  color: var(--text-muted, var(--text-secondary));
+  color: var(--ink-3);
 }
 
 .backup-keep select {
   min-height: 32px;
   padding: 0 8px;
-  border-radius: 8px;
-  border: 1px solid var(--line-soft);
-  background: rgba(255, 255, 255, 0.03);
-  color: var(--text-primary);
+  border-radius: var(--r-md);
+  border: 1px solid var(--line);
+  background: var(--surface-wash);
+  color: var(--ink);
   outline: none;
 }
 
@@ -8310,10 +8673,10 @@ onMounted(() => {
   width: 56px;
   min-height: 32px;
   padding: 0 8px;
-  border-radius: 8px;
-  border: 1px solid var(--line-soft);
-  background: rgba(255, 255, 255, 0.03);
-  color: var(--text-primary);
+  border-radius: var(--r-md);
+  border: 1px solid var(--line);
+  background: var(--surface-wash);
+  color: var(--ink);
   outline: none;
 }
 
@@ -8341,26 +8704,64 @@ onMounted(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 13px;
-  color: var(--text-primary);
+  color: var(--ink);
   font-variant-numeric: tabular-nums;
 }
 
 .backup-size {
   flex: 0 0 auto;
   font-size: 12px;
-  color: var(--text-muted, var(--text-secondary));
+  color: var(--ink-3);
+}
+
+/* Knowledge API: the warning has to read as a warning, since enabling this
+   widens the app's trust boundary to every process on the machine. */
+.knowledge-api-warning {
+  color: var(--warning);
+}
+
+.knowledge-api-error {
+  color: var(--danger);
+}
+
+.api-status {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.api-status.is-up {
+  color: var(--success);
+}
+
+.api-status.is-down {
+  color: var(--ink-3);
+}
+
+.api-token {
+  flex: 1 1 220px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 8px 12px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--line);
+  background: var(--surface-wash);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 12px;
 }
 
 .settings-btn.primary {
-  background: var(--accent-soft);
-  border-color: rgba(106, 169, 255, 0.32);
-  color: var(--text-primary);
+  background: var(--accent-tint);
+  border-color: var(--accent-line);
+  color: var(--ink);
 }
 
 .settings-btn.primary-subtle {
-  background: rgba(106, 169, 255, 0.12);
-  border-color: rgba(106, 169, 255, 0.28);
-  color: var(--text-primary);
+  background: var(--accent-tint);
+  border-color: var(--accent-line);
+  color: var(--ink);
 }
 
 .settings-btn:disabled {
@@ -8376,7 +8777,7 @@ onMounted(() => {
 
   .settings-nav {
     border-right: none;
-    border-bottom: 1px solid var(--line-soft);
+    border-bottom: 1px solid var(--line);
     flex-direction: row;
     overflow-x: auto;
   }
@@ -8387,7 +8788,7 @@ onMounted(() => {
 
   .provider-list {
     border-right: none;
-    border-bottom: 1px solid var(--line-soft);
+    border-bottom: 1px solid var(--line);
   }
 
   .provider-detail-head,
@@ -8409,7 +8810,7 @@ onMounted(() => {
   }
 
   .model-table {
-    border-radius: 12px;
+    border-radius: var(--r-lg);
   }
 
   .model-table-head {

@@ -145,8 +145,8 @@ const externalMessage = computed(() => {
   flex: 0 0 auto;
   display: flex;
   flex-direction: column;
-  border-bottom: 1px solid var(--line-soft);
-  background: var(--bg-panel);
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-1);
 }
 
 .office-toolbar {
@@ -170,11 +170,11 @@ const externalMessage = computed(() => {
 .office-type-badge {
   flex: 0 0 auto;
   padding: 2px 7px;
-  border-radius: 6px;
+  border-radius: var(--r-sm);
   font-size: 11px;
-  font-weight: 600;
-  background: var(--accent-soft);
-  color: var(--accent);
+  font-weight: var(--w-strong);
+  background: var(--accent-tint);
+  color: var(--accent-ink);
 }
 
 .office-doc-title {
@@ -183,49 +183,49 @@ const externalMessage = computed(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 13px;
-  font-weight: 600;
-  color: var(--text-primary);
+  font-weight: var(--w-strong);
+  color: var(--ink);
 }
 
 .office-index-pill,
 .office-state-pill {
   flex: 0 0 auto;
   padding: 2px 7px;
-  border-radius: 999px;
+  border-radius: var(--r-pill);
   font-size: 11px;
-  border: 1px solid var(--line-soft);
-  color: var(--text-secondary);
+  border: 1px solid var(--line);
+  color: var(--ink-2);
 }
 
 .office-index-pill.tone-ready {
-  border-color: rgba(74, 222, 128, 0.3);
-  color: #86efac;
-  background: rgba(74, 222, 128, 0.08);
+  border-color: var(--success-line);
+  color: var(--success);
+  background: var(--success-tint);
 }
 
 .office-index-pill.tone-processing,
 .office-index-pill.tone-stale {
-  border-color: rgba(250, 204, 21, 0.35);
-  color: #fde047;
-  background: rgba(250, 204, 21, 0.08);
+  border-color: var(--warning-line);
+  color: var(--warning);
+  background: var(--warning-tint);
 }
 
 .office-index-pill.tone-failed {
-  border-color: rgba(248, 113, 113, 0.38);
-  color: #fca5a5;
-  background: rgba(248, 113, 113, 0.1);
+  border-color: var(--danger-line);
+  color: var(--danger);
+  background: var(--danger-tint);
 }
 
 .office-state-pill.dirty {
-  border-color: rgba(251, 191, 36, 0.4);
-  color: #fcd34d;
-  background: rgba(251, 191, 36, 0.12);
+  border-color: var(--warning-line);
+  color: var(--warning);
+  background: var(--warning-tint);
 }
 
 .office-state-pill.saving {
-  border-color: rgba(106, 169, 255, 0.4);
-  color: var(--accent);
-  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--accent-ink);
+  background: var(--accent-tint);
 }
 
 .office-toolbar-actions {
@@ -238,29 +238,30 @@ const externalMessage = computed(() => {
 .office-tb-btn {
   height: 28px;
   padding: 0 10px;
-  border-radius: 7px;
-  border: 1px solid var(--line-soft);
-  background: rgba(255, 255, 255, 0.04);
-  color: var(--text-secondary);
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--surface-hover);
+  color: var(--ink-2);
   font-size: 12px;
   cursor: pointer;
   white-space: nowrap;
-  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
 }
 
 .office-tb-btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.09);
-  color: var(--text-primary);
+  background: var(--surface-hover-strong);
+  color: var(--ink);
 }
 
 .office-tb-btn.primary {
-  border-color: rgba(106, 169, 255, 0.45);
-  background: rgba(106, 169, 255, 0.16);
-  color: var(--text-primary);
+  border-color: var(--accent-line);
+  background: var(--accent-tint);
+  color: var(--ink);
 }
 
 .office-tb-btn.primary:hover:not(:disabled) {
-  background: rgba(106, 169, 255, 0.26);
+  border-color: var(--accent);
+  background: var(--accent-tint);
 }
 
 .office-tb-btn:disabled {
@@ -274,16 +275,16 @@ const externalMessage = computed(() => {
   justify-content: space-between;
   gap: 10px;
   padding: 7px 14px;
-  border-top: 1px solid rgba(250, 204, 21, 0.25);
-  background: rgba(250, 204, 21, 0.08);
+  border-top: 1px solid var(--warning-line);
+  background: var(--warning-tint);
   font-size: 12px;
-  color: #fde68a;
+  color: var(--warning);
 }
 
 .office-external-banner.missing {
-  border-top-color: rgba(248, 113, 113, 0.3);
-  background: rgba(248, 113, 113, 0.1);
-  color: #fecaca;
+  border-top-color: var(--danger-line);
+  background: var(--danger-tint);
+  color: var(--danger);
 }
 
 .office-external-text {

@@ -4,6 +4,7 @@ import Graph from 'graphology'
 import Sigma from 'sigma'
 import forceAtlas2 from 'graphology-layout-forceatlas2'
 import louvain from 'graphology-communities-louvain'
+import { resolvedTheme } from '../theme'
 
 const props = defineProps({
   // { documents:[{id,title}], artifacts:[{documentId,kind,name,normalized,salience}], links:[{docA,docB,basis,weight}] }
@@ -80,15 +81,43 @@ const hasNodes = ref(false)
 const edgeTip = ref('') // click-an-edge explanation ("shared: …" / "co-cited")
 const searchQuery = ref('')
 
-const NODE_COLORS = {
-  document: '#6aa9ff',
-  concept: '#c084fc',
-  entity: '#60a5fa',
+// Sigma paints to a canvas, so these cannot be CSS variables — the renderer
+// needs literal colors. That makes the graph the one place a theme switch has
+// to be handled in JS rather than by the token layer.
+//
+// The light set is not the dark set darkened: the dark palette is tuned for
+// luminance against near-black, and those same hues (#facc15, #4ade80) turn to
+// mush on white. Each one is re-picked for contrast against its own canvas.
+const GRAPH_PALETTES = {
+  dark: {
+    node: { document: '#6aa9ff', concept: '#c084fc', entity: '#60a5fa' },
+    fallback: '#94a3b8',
+    community: [
+      '#60a5fa', '#4ade80', '#fb923c', '#c084fc', '#f87171',
+      '#2dd4bf', '#facc15', '#f472b6', '#a78bfa', '#34d399',
+    ],
+    label: '#c8d0e0',
+    edge: 'rgba(120,130,150,0.25)',
+    edgeFaded: 'rgba(120,130,150,0.05)',
+    nodeFaded: 'rgba(120,130,150,0.12)',
+    coCitation: 'rgba(106,169,255,0.5)',
+  },
+  light: {
+    node: { document: '#1668d6', concept: '#8b3fd1', entity: '#1d76c7' },
+    fallback: '#6b7280',
+    community: [
+      '#1d6fd1', '#1f8b4c', '#c2620a', '#8b3fd1', '#c62f37',
+      '#0f8b84', '#9a6b06', '#c03177', '#6d4bd1', '#12855f',
+    ],
+    label: '#3b3f47',
+    edge: 'rgba(90,100,120,0.3)',
+    edgeFaded: 'rgba(90,100,120,0.08)',
+    nodeFaded: 'rgba(90,100,120,0.16)',
+    coCitation: 'rgba(11,127,245,0.5)',
+  },
 }
-const COMMUNITY_COLORS = [
-  '#60a5fa', '#4ade80', '#fb923c', '#c084fc', '#f87171',
-  '#2dd4bf', '#facc15', '#f472b6', '#a78bfa', '#34d399',
-]
+
+const palette = computed(() => GRAPH_PALETTES[resolvedTheme.value] || GRAPH_PALETTES.dark)
 // Concepts shared by more documents than this are too generic to connect on in
 // document mode (would create a hairball + O(k^2) edges) — skip them.
 const GENERIC_CONCEPT_DOC_LIMIT = 10
@@ -412,9 +441,10 @@ function recolor() {
 function colorForNode(attrs, community) {
   if (colorBy.value === 'community') {
     const index = Number.isFinite(community) ? community : 0
-    return COMMUNITY_COLORS[((index % COMMUNITY_COLORS.length) + COMMUNITY_COLORS.length) % COMMUNITY_COLORS.length]
+    const wheel = palette.value.community
+    return wheel[((index % wheel.length) + wheel.length) % wheel.length]
   }
-  return NODE_COLORS[attrs.kind] || '#94a3b8'
+  return palette.value.node[attrs.kind] || palette.value.fallback
 }
 
 async function render() {
@@ -436,21 +466,25 @@ async function render() {
   // Kill AFTER the await (not before) so two render() calls racing through the
   // tick can't both create a Sigma and leak the first.
   if (sigma) { sigma.kill(); sigma = null }
+  // Read once and close over it: the reducers below run on every frame, and
+  // touching a computed ref inside them would re-track the dependency each pass.
+  const theme = palette.value
   sigma = new Sigma(g, containerRef.value, {
     allowInvalidContainer: true,
     renderLabels: true,
     labelDensity: 0.6,
     labelRenderedSizeThreshold: 7,
-    // Default label color is black — invisible on the dark graph overlay.
-    labelColor: { color: '#c8d0e0' },
+    // Sigma's default label color is black, which is invisible on the dark
+    // overlay and too heavy on the light one — it is set per theme either way.
+    labelColor: { color: theme.label },
     labelSize: 12,
     labelWeight: '500',
     labelFont: 'Inter, system-ui, -apple-system, sans-serif',
-    defaultEdgeColor: 'rgba(120,130,150,0.25)',
+    defaultEdgeColor: theme.edge,
     nodeReducer: (node, attrs) => {
       const res = { ...attrs }
       if (hoveredNode && node !== hoveredNode && !g.areNeighbors(node, hoveredNode)) {
-        res.color = 'rgba(120,130,150,0.12)'
+        res.color = theme.nodeFaded
         res.label = ''
       }
       return res
@@ -460,10 +494,10 @@ async function render() {
       const weight = g.getEdgeAttribute(edge, 'weight') || 1
       res.size = Math.min(5, 0.6 + Math.sqrt(weight) * 0.9)
       if (g.getEdgeAttribute(edge, 'relation') === 'co_citation') {
-        res.color = 'rgba(106,169,255,0.5)'
+        res.color = theme.coCitation
       }
       if (hoveredNode && !g.hasExtremity(edge, hoveredNode)) {
-        res.color = 'rgba(120,130,150,0.05)'
+        res.color = theme.edgeFaded
       }
       return res
     },
@@ -537,6 +571,11 @@ watch([mode, focusMode, collapseCommunities, expandedCommunities], () => {
 })
 watch(colorBy, () => {
   if (props.data) recolor()
+})
+// labelColor and defaultEdgeColor are constructor settings, so a recolor() is
+// not enough — the renderer has to be rebuilt for a theme change to reach them.
+watch(resolvedTheme, () => {
+  if (props.data) render()
 })
 </script>
 
@@ -643,7 +682,7 @@ watch(colorBy, () => {
   flex-direction: column;
   height: 100%;
   min-height: 0;
-  background: var(--bg-app);
+  background: var(--surface-0);
 }
 
 .graph-head {
@@ -653,14 +692,14 @@ watch(colorBy, () => {
   gap: 12px;
   padding: 0 18px;
   min-height: 60px;
-  border-bottom: 1px solid var(--line-soft);
+  border-bottom: 1px solid var(--line);
   flex-wrap: wrap;
 }
 
 .graph-title {
   font-size: 15px;
-  font-weight: 700;
-  color: var(--text-primary);
+  font-weight: var(--w-strong);
+  color: var(--ink);
 }
 
 .graph-search {
@@ -668,10 +707,10 @@ watch(colorBy, () => {
   min-width: 120px;
   height: 30px;
   padding: 0 12px;
-  border: 1px solid var(--line-soft);
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.03);
-  color: var(--text-primary);
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  background: var(--surface-wash);
+  color: var(--ink);
   font-size: 12px;
   outline: none;
 }
@@ -684,40 +723,40 @@ watch(colorBy, () => {
 
 .graph-segmented {
   display: inline-flex;
-  border: 1px solid var(--line-soft);
-  border-radius: 999px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
   overflow: hidden;
 }
 
 .graph-segmented button {
   border: none;
   background: transparent;
-  color: var(--text-secondary);
+  color: var(--ink-2);
   padding: 5px 12px;
   font-size: 12px;
   cursor: pointer;
 }
 
 .graph-segmented button.active {
-  background: rgba(106, 169, 255, 0.16);
-  color: var(--text-primary);
+  background: var(--accent-tint);
+  color: var(--ink);
 }
 
 .graph-refresh,
 .graph-retry {
-  border: 1px solid var(--line-soft);
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.03);
-  color: var(--text-secondary);
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  background: var(--surface-wash);
+  color: var(--ink-2);
   padding: 5px 12px;
   font-size: 12px;
   cursor: pointer;
 }
 
 .graph-toggle-on {
-  border-color: rgba(106, 169, 255, 0.5) !important;
-  background: rgba(106, 169, 255, 0.16) !important;
-  color: var(--text-primary) !important;
+  border-color: var(--accent-line) !important;
+  background: var(--accent-tint) !important;
+  color: var(--ink) !important;
 }
 
 .graph-close {
@@ -725,19 +764,19 @@ watch(colorBy, () => {
   height: 28px;
   display: grid;
   place-items: center;
-  border: 1px solid var(--line-soft);
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.03);
-  color: var(--text-secondary);
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  background: var(--surface-wash);
+  color: var(--ink-2);
   cursor: pointer;
   font-size: 13px;
   margin-left: 2px;
 }
 
 .graph-close:hover {
-  color: var(--text-primary);
-  border-color: rgba(255, 120, 120, 0.5);
-  background: rgba(255, 120, 120, 0.12);
+  color: var(--ink);
+  border-color: var(--danger-line);
+  background: var(--danger-tint);
 }
 
 .graph-legend {
@@ -745,15 +784,15 @@ watch(colorBy, () => {
   gap: 16px;
   padding: 7px 18px;
   font-size: 11px;
-  color: var(--text-muted);
-  border-bottom: 1px solid var(--line-soft);
+  color: var(--ink-3);
+  border-bottom: 1px solid var(--line);
 }
 
 .graph-legend .dot {
   display: inline-block;
   width: 9px;
   height: 9px;
-  border-radius: 999px;
+  border-radius: var(--r-pill);
   margin-right: 5px;
   vertical-align: middle;
 }
@@ -781,12 +820,12 @@ watch(colorBy, () => {
   align-items: center;
   justify-content: center;
   gap: 10px;
-  color: var(--text-muted);
+  color: var(--ink-3);
   font-size: 13px;
 }
 
 .graph-state-error {
-  color: #ffb3b3;
+  color: var(--danger);
 }
 
 .graph-insights {
@@ -797,11 +836,11 @@ watch(colorBy, () => {
   max-height: calc(100% - 24px);
   overflow-y: auto;
   padding: 12px 14px;
-  border: 1px solid var(--line-soft);
-  border-radius: 12px;
-  background: rgba(29, 31, 35, 0.96);
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background: var(--surface-1);
   backdrop-filter: blur(8px);
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+  box-shadow: var(--shadow-overlay);
 }
 
 .insights-section {
@@ -810,10 +849,10 @@ watch(colorBy, () => {
 
 .insights-label {
   font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
+  font-weight: var(--w-medium);
+  letter-spacing: var(--tracking-caps);
   text-transform: uppercase;
-  color: var(--text-muted);
+  color: var(--ink-3);
   margin-bottom: 6px;
 }
 
@@ -824,9 +863,9 @@ watch(colorBy, () => {
   padding: 5px 8px;
   margin-bottom: 3px;
   border: 1px solid transparent;
-  border-radius: 7px;
+  border-radius: var(--r-sm);
   background: transparent;
-  color: var(--text-secondary);
+  color: var(--ink-2);
   font-size: 12px;
   cursor: pointer;
   overflow: hidden;
@@ -835,9 +874,9 @@ watch(colorBy, () => {
 }
 
 .insights-item:hover {
-  background: rgba(255, 255, 255, 0.05);
-  border-color: rgba(106, 169, 255, 0.25);
-  color: var(--text-primary);
+  background: var(--surface-hover);
+  border-color: var(--accent-line);
+  color: var(--ink);
 }
 
 .insights-link {
@@ -845,13 +884,13 @@ watch(colorBy, () => {
 }
 
 .insights-meta {
-  color: var(--text-muted);
+  color: var(--ink-3);
   font-size: 11px;
 }
 
 .insights-empty {
   font-size: 12px;
-  color: var(--text-muted);
+  color: var(--ink-3);
 }
 
 .graph-edge-tip {
@@ -861,10 +900,10 @@ watch(colorBy, () => {
   transform: translateX(-50%);
   max-width: 70%;
   padding: 6px 14px;
-  border: 1px solid rgba(106, 169, 255, 0.4);
-  border-radius: 999px;
-  background: rgba(29, 31, 35, 0.96);
-  color: var(--text-primary);
+  border: 1px solid var(--accent-line);
+  border-radius: var(--r-pill);
+  background: var(--surface-1);
+  color: var(--ink);
   font-size: 12px;
   cursor: pointer;
   overflow: hidden;

@@ -541,6 +541,7 @@ enum RagToolName {
     QueryKnowledgeGraph,
     SearchLibraryKnowledge,
     ListTrendingPapers,
+    ListSources,
     ReadNoteSource,
     ProposeNoteEdit,
     ReadSheet,
@@ -597,6 +598,7 @@ impl RagToolName {
             Self::QueryKnowledgeGraph => "query_knowledge_graph",
             Self::SearchLibraryKnowledge => "search_library_knowledge",
             Self::ListTrendingPapers => "list_trending_papers",
+            Self::ListSources => "list_sources",
             Self::ReadNoteSource => "read_note_source",
             Self::ProposeNoteEdit => "propose_note_edit",
             Self::ReadSheet => "read_sheet",
@@ -863,6 +865,22 @@ pub fn rag_tool_specs_for_capabilities(capabilities: RagToolCapabilities) -> Vec
             }),
         });
     }
+    // The library's table of contents. Every other tool needs a documentId to read
+    // one source; without an enumeration there is no way to obtain one except by
+    // guessing a topic. That matters most for an external MCP client, which cannot
+    // see the sidebar.
+    specs.push(RagToolSpec {
+        name: "list_sources",
+        description: "List the sources in the knowledge base — id, title, kind, collection and index state. Use this to discover what exists and to get the `documentId` the per-source tools need. Optionally filter by a title substring or by kind (pdf, docx, xlsx, pptx, note, markdown, web). For 'what do I have about X', prefer search_library_knowledge, which searches meaning rather than titles.",
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string", "description": "Case-insensitive substring of the title" },
+                "contentType": { "type": "string", "description": "Restrict to one kind: pdf, docx, xlsx, pptx, note, markdown, text, web" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Max sources (default 30)" }
+            }
+        }),
+    });
     // Authored sources (notes / markdown / clips) keep their Markdown in body_md, and
     // the user edits it live. Retrieval tools only ever see the *indexed* chunks, which
     // lag a save and are split up — useless when the question is about the draft as a
@@ -1380,6 +1398,7 @@ pub fn execute_rag_tool_call_with_adapter(
         "search_library_knowledge" => execute_search_library_knowledge_tool(&registry, args),
         "list_trending_papers" => execute_list_trending_papers_tool(&registry, args),
         // Web tools: not document-scoped. The Exa key (if any) lives in app_settings.
+        "list_sources" => execute_list_sources_tool(&registry, args),
         "read_note_source" => execute_read_note_source_tool(&registry),
         "propose_note_edit" => execute_propose_note_edit_tool(&registry, args),
         "read_sheet" => execute_read_sheet_tool(&registry, args),
@@ -1647,8 +1666,7 @@ fn execute_search_library_knowledge_tool(
 ) -> Result<RagToolExecutionOutput, String> {
     let query = string_arg(args, "query").unwrap_or_default().to_string();
     let limit = u32_arg(args, "limit", 10, 1, 20) as usize;
-    let hits =
-        crate::runtime::knowledge_graph::search_library(registry.conn, &query, limit)?;
+    let hits = crate::runtime::knowledge_graph::search_library(registry.conn, &query, limit)?;
     let citations: Vec<Citation> = hits
         .iter()
         .enumerate()
@@ -1847,6 +1865,114 @@ fn execute_read_note_source_tool(
             RagToolName::ReadNoteSource,
             serde_json::json!({ "documentId": registry.document_id }),
             1,
+        ),
+    })
+}
+
+/// Enumerate the library's sources.
+///
+/// Every per-source tool needs a `documentId`, and nothing else hands one out
+/// except `search_library_knowledge`, which matches on precipitated meaning and
+/// so cannot answer "what is actually in here". An external MCP client has no
+/// sidebar to read, making this its entry point.
+fn execute_list_sources_tool(
+    registry: &RagToolRegistry<'_>,
+    args: &serde_json::Value,
+) -> Result<RagToolExecutionOutput, String> {
+    let query = string_arg(args, "query")
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    let content_type = string_arg(args, "contentType")
+        .map(|value| value.trim().to_lowercase())
+        .filter(|value| !value.is_empty());
+    let limit = u32_arg(args, "limit", 30, 1, 100);
+
+    let mut sql = String::from(
+        "SELECT d.id, d.title, d.content_type, d.index_status, d.page_count,
+                COALESCE(c.name, '')
+         FROM documents d
+         LEFT JOIN collections c ON c.id = d.collection_id
+         WHERE 1 = 1",
+    );
+    if !query.is_empty() {
+        sql.push_str(" AND instr(lower(d.title), ?1) > 0");
+    }
+    if content_type.is_some() {
+        sql.push_str(if query.is_empty() {
+            " AND lower(d.content_type) = ?1"
+        } else {
+            " AND lower(d.content_type) = ?2"
+        });
+    }
+    // Most recently touched first: what the user worked on last is the likeliest
+    // thing a caller is asking about.
+    sql.push_str(" ORDER BY d.last_opened_at DESC, d.updated_at DESC LIMIT ");
+    sql.push_str(&limit.to_string());
+
+    let mut stmt = registry
+        .conn
+        .prepare(&sql)
+        .map_err(|err| format!("Failed to list sources: {err}"))?;
+    let map_row = |row: &rusqlite::Row<'_>| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, String>(5)?,
+        ))
+    };
+    let rows = match (query.is_empty(), &content_type) {
+        (true, None) => stmt.query_map([], map_row),
+        (false, None) => stmt.query_map(params![query], map_row),
+        (true, Some(kind)) => stmt.query_map(params![kind], map_row),
+        (false, Some(kind)) => stmt.query_map(params![query, kind], map_row),
+    }
+    .map_err(|err| format!("Failed to list sources: {err}"))?
+    .collect::<Result<Vec<_>, _>>()
+    .map_err(|err| format!("Failed to list sources: {err}"))?;
+
+    let citations: Vec<Citation> = rows
+        .iter()
+        .enumerate()
+        .map(|(index, (id, title, kind, status, pages, collection))| {
+            let mut facts = vec![format!("kind: {kind}")];
+            if !collection.is_empty() {
+                facts.push(format!("collection: {collection}"));
+            }
+            if *pages > 1 {
+                facts.push(format!("pages: {pages}"));
+            }
+            // State the index status: a source still indexing answers poorly, and
+            // the caller should know that rather than conclude the content is thin.
+            if status != "indexed" {
+                facts.push(format!("index: {status}"));
+            }
+            Citation {
+                // Keyed by document so repeated calls dedupe rather than stack.
+                id: format!("source-{id}"),
+                label: format!("[{}]", index + 1),
+                page: 0,
+                block_id: String::new(),
+                section_title: Some("library source".to_string()),
+                quote: format!("{title} — documentId: {id} ({})", facts.join(", ")),
+                bbox_list: serde_json::json!([]),
+                document_id: id.clone(),
+                source: "library_index".to_string(),
+            }
+        })
+        .collect();
+    let count = citations.len();
+    Ok(RagToolExecutionOutput {
+        citations,
+        trace_candidates: Vec::new(),
+        tree_nodes: Vec::new(),
+        tool_call: tool_success_call(
+            RagToolName::ListSources,
+            serde_json::json!({ "query": query, "contentType": content_type, "limit": limit }),
+            count,
         ),
     })
 }
@@ -2775,7 +2901,12 @@ fn execute_propose_note_edit_tool(
             let new_text = item
                 .get("newText")
                 .and_then(|value| value.as_str())
-                .ok_or_else(|| format!("Edit {}: newText is required (use \"\" to delete)", index + 1))?
+                .ok_or_else(|| {
+                    format!(
+                        "Edit {}: newText is required (use \"\" to delete)",
+                        index + 1
+                    )
+                })?
                 .to_string();
             parsed.push(crate::runtime::note_edit::NoteEdit { old_text, new_text });
         }
@@ -2783,13 +2914,15 @@ fn execute_propose_note_edit_tool(
         let count = resolved.len();
         let json = resolved
             .into_iter()
-            .map(|item| {
-                serde_json::json!({ "oldText": item.old_text, "newText": item.new_text })
-            })
+            .map(|item| serde_json::json!({ "oldText": item.old_text, "newText": item.new_text }))
             .collect::<Vec<_>>();
         (next, serde_json::Value::Array(json), count)
     } else {
-        (content.to_string(), serde_json::Value::Null, content.lines().count())
+        (
+            content.to_string(),
+            serde_json::Value::Null,
+            content.lines().count(),
+        )
     };
     // A short ack, not the text: the model already has its own proposal, so echoing
     // it back as evidence would just burn context.
@@ -2841,7 +2974,10 @@ fn execute_web_search_tool(
     args: &serde_json::Value,
     fallback_query: &str,
 ) -> Result<RagToolExecutionOutput, String> {
-    let query = string_arg(args, "query").unwrap_or(fallback_query).trim().to_string();
+    let query = string_arg(args, "query")
+        .unwrap_or(fallback_query)
+        .trim()
+        .to_string();
     let limit = u32_arg(args, "limit", 5, 1, 10) as usize;
     let api_key = exa_api_key(registry.conn);
     let hits = crate::runtime::web_search::web_search(api_key.as_deref(), &query, limit)?;
@@ -2900,11 +3036,7 @@ fn execute_web_fetch_tool(
         citations: vec![citation],
         trace_candidates: Vec::new(),
         tree_nodes: Vec::new(),
-        tool_call: tool_success_call(
-            RagToolName::WebFetch,
-            serde_json::json!({ "url": url }),
-            1,
-        ),
+        tool_call: tool_success_call(RagToolName::WebFetch, serde_json::json!({ "url": url }), 1),
     })
 }
 
@@ -3698,23 +3830,25 @@ pub fn recall_chat_history(
 
     let candidates = selected
         .into_iter()
-        .map(|(turn_id, user_message, assistant_answer)| EvidenceCandidate {
-            chunk_id: turn_id.clone(),
-            document_id: document_id.to_string(),
-            page: 0,
-            block_id: turn_id,
-            section_title: Some("Chat history".to_string()),
-            quote: format!(
-                "Q: {}\nA: {}",
-                truncate_chars(user_message.trim(), 200),
-                truncate_chars(assistant_answer.trim(), 320)
-            ),
-            bbox_list: serde_json::json!([]),
-            score: 0.0,
-            source: "chat_history".to_string(),
-            tree_node_id: None,
-            block_role: None,
-        })
+        .map(
+            |(turn_id, user_message, assistant_answer)| EvidenceCandidate {
+                chunk_id: turn_id.clone(),
+                document_id: document_id.to_string(),
+                page: 0,
+                block_id: turn_id,
+                section_title: Some("Chat history".to_string()),
+                quote: format!(
+                    "Q: {}\nA: {}",
+                    truncate_chars(user_message.trim(), 200),
+                    truncate_chars(assistant_answer.trim(), 320)
+                ),
+                bbox_list: serde_json::json!([]),
+                score: 0.0,
+                source: "chat_history".to_string(),
+                tree_node_id: None,
+                block_role: None,
+            },
+        )
         .collect();
     Ok(candidates)
 }
@@ -9054,7 +9188,13 @@ mod tests {
         .unwrap();
 
         // No query → both papers.
-        let all = execute_rag_tool_call(&conn, "doc", "list_trending_papers", &serde_json::json!({}), "");
+        let all = execute_rag_tool_call(
+            &conn,
+            "doc",
+            "list_trending_papers",
+            &serde_json::json!({}),
+            "",
+        );
         assert_eq!(all.tool_call.tool, "list_trending_papers");
         assert_eq!(all.citations.len(), 2);
 
@@ -9135,6 +9275,64 @@ mod tests {
     }
 
     #[test]
+    fn list_sources_enumerates_the_library_and_filters() {
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        conn.execute_batch(
+            "CREATE TABLE collections (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+             CREATE TABLE documents (
+                id TEXT PRIMARY KEY, title TEXT NOT NULL, content_type TEXT NOT NULL,
+                index_status TEXT NOT NULL, page_count INTEGER NOT NULL DEFAULT 0,
+                collection_id TEXT, last_opened_at INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO collections (id, name) VALUES ('c1', 'Research');
+             INSERT INTO documents
+               (id, title, content_type, index_status, page_count, collection_id, last_opened_at)
+             VALUES
+               ('pdf-1', 'Attention Paper', 'pdf', 'indexed', 12, 'c1', 300),
+               ('xls-1', 'Q3 Budget', 'xlsx', 'indexed', 1, NULL, 200),
+               ('note-1', 'Budget notes', 'note', 'indexing', 1, NULL, 100);",
+        )
+        .expect("schema");
+        let registry = RagToolRegistry::new(&conn, "pdf-1", 4_000);
+
+        let all = execute_list_sources_tool(&registry, &serde_json::json!({})).expect("list");
+        assert_eq!(all.citations.len(), 3);
+        // Most recently opened first, so the likely subject comes first.
+        assert!(all.citations[0].quote.starts_with("Attention Paper"));
+        // The id is in the text: it is what every per-source tool needs next.
+        assert!(all.citations[0].quote.contains("documentId: pdf-1"));
+        assert!(all.citations[0].quote.contains("collection: Research"));
+        // A source that is not ready says so, rather than reading as thin content.
+        assert!(
+            all.citations[2].quote.contains("index: indexing"),
+            "{}",
+            all.citations[2].quote
+        );
+
+        // Title filter is case-insensitive and matches mid-string.
+        let budget =
+            execute_list_sources_tool(&registry, &serde_json::json!({ "query": "budget" }))
+                .expect("filtered");
+        assert_eq!(budget.citations.len(), 2);
+
+        let sheets =
+            execute_list_sources_tool(&registry, &serde_json::json!({ "contentType": "xlsx" }))
+                .expect("by kind");
+        assert_eq!(sheets.citations.len(), 1);
+        assert_eq!(sheets.citations[0].document_id, "xls-1");
+
+        // Both filters together.
+        let both = execute_list_sources_tool(
+            &registry,
+            &serde_json::json!({ "query": "budget", "contentType": "note" }),
+        )
+        .expect("both");
+        assert_eq!(both.citations.len(), 1);
+        assert_eq!(both.citations[0].document_id, "note-1");
+    }
+
+    #[test]
     fn read_note_source_returns_body_and_rejects_file_backed_documents() {
         let conn = Connection::open_in_memory().expect("in-memory db");
         conn.execute_batch(
@@ -9201,7 +9399,11 @@ mod tests {
 
         // Crucially: nothing was written. The editor stays the single writer.
         let body: String = conn
-            .query_row("SELECT body_md FROM documents WHERE id = 'note-1'", [], |r| r.get(0))
+            .query_row(
+                "SELECT body_md FROM documents WHERE id = 'note-1'",
+                [],
+                |r| r.get(0),
+            )
             .expect("body");
         assert_eq!(body, "old body");
 
@@ -9237,7 +9439,10 @@ mod tests {
 
         // oldText comes back resolved to the note's VERBATIM text (curly punctuation
         // intact), so the apply step needs only an exact match.
-        assert_eq!(output.tool_call.input["edits"][0]["oldText"], "He said “hi” — ok.");
+        assert_eq!(
+            output.tool_call.input["edits"][0]["oldText"],
+            "He said “hi” — ok."
+        );
         // `content` is the resulting full text, for the preview.
         assert_eq!(
             output.tool_call.input["content"],
@@ -9245,7 +9450,11 @@ mod tests {
         );
         // Still no write.
         let body: String = conn
-            .query_row("SELECT body_md FROM documents WHERE id = 'note-1'", [], |r| r.get(0))
+            .query_row(
+                "SELECT body_md FROM documents WHERE id = 'note-1'",
+                [],
+                |r| r.get(0),
+            )
             .expect("body");
         assert!(body.contains("He said “hi” — ok."));
 
@@ -9288,8 +9497,12 @@ mod tests {
                 // Read-only structured source readers: always offered, and error cleanly
                 // on mismatched file types.
                 "read_note_source",
+                // Always offered: spreadsheets expose their grid; errors for non-xlsx.
                 "read_sheet",
                 "read_docx_paragraphs",
+                // Always offered: the library's table of contents, and the only
+                // way to obtain a documentId without guessing at a topic.
+                "list_sources"
             ])
         );
         // Proposal tools are strictly gated on `proposals_enabled: true`.
@@ -10427,7 +10640,8 @@ mod tests {
         let conn = setup_cross_doc_conn();
         insert_cross_doc_chunk(&conn, "primary", "p1", "primary doc mentions apples");
         insert_cross_doc_chunk(&conn, "ref-1", "r1", "reference doc mentions apples too");
-        let args = serde_json::json!({ "query": "apples", "mode": "literal", "documentId": "ref-1" });
+        let args =
+            serde_json::json!({ "query": "apples", "mode": "literal", "documentId": "ref-1" });
         let out = execute_rag_tool_call_for_capabilities(
             &conn,
             "primary",
@@ -10507,9 +10721,16 @@ mod tests {
         // Focus leads and is tagged; @-referenced doc is tagged.
         assert_eq!(manifest.entries[0].document_id, "focus");
         assert!(manifest.entries[0].is_focus);
-        assert!(manifest.entries.iter().any(|e| e.document_id == "ref" && e.is_referenced));
+        assert!(manifest
+            .entries
+            .iter()
+            .any(|e| e.document_id == "ref" && e.is_referenced));
         // The relevant doc outranks the unrelated one and got a summary.
-        let hit = manifest.entries.iter().find(|e| e.document_id == "hit").expect("hit");
+        let hit = manifest
+            .entries
+            .iter()
+            .find(|e| e.document_id == "hit")
+            .expect("hit");
         assert!(hit.summary.contains("attention"));
         assert_eq!(hit.rel_dir, "c");
         let prompt = manifest.to_prompt_block();
@@ -10553,12 +10774,14 @@ mod tests {
         .expect("seed");
 
         // Topical search: the relevant doc ranks first; the non-indexed doc is gone.
-        let hits = search_workspace_documents(&conn, "transformer attention", 10, &[]).expect("search");
+        let hits =
+            search_workspace_documents(&conn, "transformer attention", 10, &[]).expect("search");
         assert_eq!(hits[0].document_id, "hit");
         assert!(hits.iter().all(|hit| hit.document_id != "pending"));
 
         // `exclude` removes already-pinned docs.
-        let excluded = search_workspace_documents(&conn, "transformer", 10, &["hit"]).expect("search");
+        let excluded =
+            search_workspace_documents(&conn, "transformer", 10, &["hit"]).expect("search");
         assert!(excluded.iter().all(|hit| hit.document_id != "hit"));
 
         // Empty query = browse by recency (most recently opened first).
@@ -10690,8 +10913,22 @@ mod tests {
     #[test]
     fn recall_chat_history_keyword_ranks_by_term_overlap() {
         let conn = setup_chat_history_conn();
-        insert_chat_turn(&conn, "t1", "doc", "we discussed pruning", "the pruning method", 1);
-        insert_chat_turn(&conn, "t2", "doc", "unrelated weather chat", "sunny today", 2);
+        insert_chat_turn(
+            &conn,
+            "t1",
+            "doc",
+            "we discussed pruning",
+            "the pruning method",
+            1,
+        );
+        insert_chat_turn(
+            &conn,
+            "t2",
+            "doc",
+            "unrelated weather chat",
+            "sunny today",
+            2,
+        );
         let hits = recall_chat_history(&conn, "doc", "pruning method", false, 5).expect("recall");
         // The matching turn ranks first; non-matching turns degrade to recent (no
         // longer filtered out, so the agent still gets a fallback instead of empty).
@@ -10704,7 +10941,14 @@ mod tests {
         // Stored turn uses "剪枝方法"; the query rewords it as "模型剪枝的方法".
         // Han chars aren't split by query_terms, so single-char CJK overlap must
         // still rank the relevant turn above an unrelated one.
-        insert_chat_turn(&conn, "t1", "doc", "请解释剪枝方法", "剪枝方法是一种压缩技术", 1);
+        insert_chat_turn(
+            &conn,
+            "t1",
+            "doc",
+            "请解释剪枝方法",
+            "剪枝方法是一种压缩技术",
+            1,
+        );
         insert_chat_turn(&conn, "t2", "doc", "今天天气怎么样", "晴天", 2);
         let hits = recall_chat_history(&conn, "doc", "模型剪枝的方法", false, 5).expect("recall");
         assert_eq!(hits[0].block_id, "t1");
@@ -10724,7 +10968,14 @@ mod tests {
             1,
             crate::CURRENT_INDEX_VERSION - 1,
         );
-        insert_chat_turn(&conn, "fresh", "doc", "new pruning question", "new answer", 2);
+        insert_chat_turn(
+            &conn,
+            "fresh",
+            "doc",
+            "new pruning question",
+            "new answer",
+            2,
+        );
         let hits = recall_chat_history(&conn, "doc", "pruning", false, 5).expect("recall");
         assert!(hits.iter().all(|h| h.block_id != "stale"));
         assert!(hits.iter().any(|h| h.block_id == "fresh"));
@@ -10733,7 +10984,14 @@ mod tests {
     #[test]
     fn recall_chat_history_literal_matches_exact_substring() {
         let conn = setup_chat_history_conn();
-        insert_chat_turn(&conn, "t1", "doc", "what is the F1-score", "the F1-score is 0.9", 1);
+        insert_chat_turn(
+            &conn,
+            "t1",
+            "doc",
+            "what is the F1-score",
+            "the F1-score is 0.9",
+            1,
+        );
         insert_chat_turn(&conn, "t2", "doc", "general question", "general answer", 2);
         let hits = recall_chat_history(&conn, "doc", "f1-score", true, 5).expect("recall");
         assert_eq!(hits.len(), 1);

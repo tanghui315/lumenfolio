@@ -1,12 +1,10 @@
 <div align="center">
   <img src="./src/assets/lumenfolio-logo-transparent.png" alt="Lumenfolio logo" width="96">
   <h1>Lumenfolio</h1>
-  <p><strong>Local-first AI paper reader with verifiable page/bbox evidence.</strong></p>
-  <p>Ask questions, translate PDFs, inspect tables/figures, and use local Codex / Claude Code agents without uploading papers by default.</p>
+  <p><strong>A local-first AI knowledge base — your second brain, fed by everything you read.</strong></p>
+  <p>Collect PDFs, Office files, web pages and your own notes; write and link them in the app; then ask your whole library and get answers with citations that jump back to the source.</p>
   <p>
     <a href="https://github.com/tanghui315/lumenfolio/releases/latest"><strong>Download</strong></a>
-    ·
-    <a href="./docs/assets/lumenfolio-demo.gif"><strong>Watch 30s Demo</strong></a>
     ·
     <a href="https://github.com/tanghui315/lumenfolio/stargazers"><strong>Star on GitHub</strong></a>
     ·
@@ -16,81 +14,87 @@
   <p><a href="./README.zh-CN.md">中文文档 (Chinese README)</a></p>
 </div>
 
-Lumenfolio is a local-first desktop AI reading workspace for academic PDFs. It combines a focused PDF reader, vectorless agentic RAG, layout-aware translation, evidence-anchored notes, OCR / TSR visual evidence, and local Codex / Claude Code agents into one reading environment.
+Lumenfolio is a local-first desktop knowledge base with an AI agent that can actually read it. You bring in sources — PDFs, Word/Excel/PowerPoint files, web clips, Markdown, or notes you write yourself — and Lumenfolio indexes them into one searchable, linkable library on your machine.
 
-It is not just "chat over a PDF". Lumenfolio is built around local document evidence: pages, blocks, chunks, structure, tables, visual regions, citations, and bounding boxes that can point back to the original PDF. That evidence can also be exposed through local MCP tools so your signed-in Codex / Claude Code CLI can gather evidence and answer inside the reading workflow.
+The default loop is **ask your whole knowledge base**. Focusing on a single source is the option, not the requirement.
 
-![Lumenfolio demo](./resources/screenshot/lumenfolio-demo-cut-speed-compact.gif)
+It is not "chat over a file". Answers are grounded in a local evidence layer — pages, blocks, chunks, structure, tables, visual regions, citations and bounding boxes — that points back at the exact place a claim came from. That same evidence layer can be exposed through local MCP tools, so a signed-in Codex / Claude Code CLI can gather evidence and answer inside your library.
 
-If Lumenfolio helps your paper-reading workflow, a star helps more researchers discover it.
+If Lumenfolio is useful to you, a star helps other people find it.
 
-## Why Not Another PDF Chat?
+## What Makes It Different
 
-| Capability | Typical PDF chat | Lumenfolio |
+| Capability | Typical AI notes / PDF chat | Lumenfolio |
 | --- | --- | --- |
-| Evidence | Text snippets or loose citations | Page / bbox citations that jump back to the exact PDF region |
-| Retrieval | Chunk + embedding + vector DB by default | PDF structure + SQLite FTS + page/block evidence loop; vectorless by default |
-| Privacy | Often uploads documents to a hosted service | Local indexing first; cloud calls depend on the provider you choose |
-| Tables and figures | Often treated as surrounding text | OCR, TSR-ready table evidence, visual crops, and figure/table inspection |
-| Workflow | A chat box beside a file | Reader, translation, notes, evidence chain, agent trace, and local agents in one workspace |
+| Scope | One file, or a notes app with no documents | One library: documents, web clips and authored notes, asked together |
+| Evidence | Text snippets or loose citations | Page / bbox / slide / cell citations that jump back to the exact source region |
+| Retrieval | Chunk + embedding + vector DB by default | Document structure + SQLite FTS + page/block evidence loop; vectorless by default |
+| Privacy | Often uploads your documents to a hosted service | Local indexing first; cloud calls only to the provider you choose |
+| Your data | Locked in a proprietary store | Notes mirrored as plain `.md` files; database snapshots you can restore |
+| Writing | Read-only, or notes with no sources | A real Markdown editor with `[[wikilinks]]`, and an agent that can propose precise edits |
 
-## Screenshots
+## Sources
 
-**Side-by-side PDF translation**
+Everything below becomes a first-class, askable source in the same library.
 
-![Lumenfolio side-by-side PDF translation](./docs/assets/lumenfolio-translation-split.png)
+- **PDF** — indexed with page/bbox evidence, plus OCR for scanned files and layout-aware translation.
+- **Office** — Word (`.docx`), Excel (`.xlsx`) and PowerPoint (`.pptx`), each previewed in-app and indexed for retrieval:
+  - Word renders at high fidelity and its paragraphs are the retrieval unit.
+  - Excel keeps merged cells and multi-level headers aligned, shows A1 row/column headers, and indexes each row as a self-describing record (`Region: West | Revenue: 3140`) plus the sheet's formulas — so a question can be answered by a row, and a cited row is highlighted in the grid.
+  - PowerPoint renders real slide layouts, and indexes one block per slide including **speaker notes**, SmartArt and chart labels — often the fullest text in a deck. Slide pictures are registered as visual evidence, so a vision-capable model can read the diagrams too.
+- **Web clips** — paste a URL and keep the readable article as a source.
+- **Notes and Markdown** — write directly in the app, or import existing `.md`.
 
-**Agentic RAG with evidence trace**
+Sources are organised into **collections** (nestable folders), and both collections and sources can be dragged into whatever order you want. Filing is metadata only: nothing on disk is moved, and importing a file references it where it already lives.
 
-![Lumenfolio agentic RAG chat with evidence trace](./docs/assets/lumenfolio-rag-chat.png)
+## Ask Your Whole Knowledge Base
 
-**Cross-document knowledge graph**
+With no source selected, the centre of the app is the conversation — ask across everything you have collected.
 
-![Lumenfolio cross-document knowledge graph](./docs/assets/lumenfolio-knowledge-graph.png)
+- The agent searches the whole indexed library by topic, then routes retrieval into the right documents; large libraries are discovered on demand instead of being stuffed into the prompt.
+- Type `@` — or drag a source from the sidebar into the composer — to pin specific sources to a question (up to 4 alongside the current one).
+- Citations carry their source, page and bbox. Click one to jump back: a PDF scrolls to the highlighted region, a Word paragraph or an Excel row is highlighted in place.
+- Search is CJK-aware: Chinese, Japanese and Korean text is segmented per character at index time, so a term in the middle of a phrase is findable — not only one anchored at the start.
 
-**Trending papers, queryable by the agent**
+Small talk short-circuits the retrieval loop, so "hello" answers instantly instead of running a search.
 
-![Lumenfolio trending papers with a context-aware agent](./docs/assets/lumenfolio-trending-papers.png)
+## Write, Link, and Let the Agent Help
 
-## Why Lumenfolio
+Notes are not an afterthought — they are a source you author.
 
-Most PDF AI tools optimize for quick answers. Lumenfolio is designed for deep reading: following claims, checking citations, translating difficult sections, and keeping notes tied to the exact place where an idea appears.
+- A **WYSIWYG Markdown editor** (Milkdown/Crepe) with a Typora-like feel: live formatting, tables, code blocks, and LaTeX math.
+- **`[[wikilinks]]`** between notes, with backlinks. A link to a note that does not exist yet creates it on click.
+- **Autosave** — no Save button. New notes start title-first, like Obsidian.
+- The agent can **read the note you are editing** and **propose precise edits**: it names the exact text to replace, you see a red/green diff of just those hunks, and nothing is applied until you accept. Edits are re-checked against your buffer at apply time, so anything you typed meanwhile survives — and a stale proposal is refused rather than overwriting your work.
 
-The core product principles are:
+The edit mechanism deliberately follows what shipped coding agents converged on (exact match, required uniqueness, no fuzzy fallbacks) — fuzzy matching is what makes an editor destroy the text it was asked to improve.
 
-- **Local-first by default**: PDFs, indexes, chat history, notes, provider settings, and API keys stay on the user's machine.
-- **Evidence-grounded answers**: answers are expected to cite page-level and bbox-level evidence from the current PDF.
-- **Vectorless agentic RAG**: retrieval does not require embeddings or a vector database.
-- **Local agent providers**: use a locally installed Codex or Claude Code subscription as a chat model, without configuring a separate API key in Lumenfolio.
-- **Layout-aware translation**: PDF translation is handled as a document-layout problem, not just plain text translation.
-- **Anchored notes**: highlights and comments are attached to PDF coordinates and quotes, so they can jump back to the source.
+## Your Data, Backup and Sync
 
-## Vision
+- **Notes are mirrored as plain `.md` files** in a folder you choose. Point it at iCloud, Dropbox, Syncthing or a WebDAV mount and your notes are carried off this machine with no integration on our side — and no lock-in, since they are just Markdown. If the database is ever lost, the notes are still there and can be recovered back into the app.
+- **Database snapshots** capture what only exists in SQLite — collections, chat history, settings. Snapshots use `VACUUM INTO` (never a file copy, which is how a live SQLite database gets corrupted in a sync folder), are safe to take while you work, and restore on the next launch while keeping the database they replaced. Manual, or on a schedule you choose.
+- Nothing leaves your machine except calls to the model provider you configured.
 
-Lumenfolio aims to become a Cursor-like AI workspace for academic papers: a local-first environment where readers can translate, question, annotate, compare, and eventually analyze papers with an agent that understands document structure and stays grounded in verifiable evidence.
+**Multi-device: this is backup, not sync.** The database is the single source of truth, and the app does not read external edits to the `.md` files — edit a note in another editor and your next in-app save of it overwrites that change. Collections, chat history and the index exist only on the machine that made them. So do not run two copies of Lumenfolio against one synced notes folder. Real two-way sync needs conflict resolution and is deliberately not attempted yet.
 
-The long-term direction is not generic PDF chat. It is a paper analysis workspace with:
+**Moving to a new machine**: point the new install at the same notes folder and use *Recover notes from folder*, then restore a database snapshot to bring collections and chat history across.
 
-- citation-grounded reasoning over local PDFs
-- structure-aware navigation across sections, figures, tables, and references
-- translation and note-taking as part of the same reading loop
-- multi-turn research memory for a paper or reading collection
-- agentic workflows for summarizing claims, comparing methods, extracting experiments, and checking evidence
+> A SQLite database must never live in a cloud-sync folder. That is why notes are mirrored as files and the database is snapshotted, rather than the app data directory simply being synced.
 
 ## Vectorless Agentic RAG
 
-Lumenfolio's RAG pipeline is vectorless by design. It does not require an embedding model, vector database, or external retrieval service.
+Lumenfolio's retrieval is vectorless by design: no embedding model, no vector database, no external retrieval service.
 
-Instead, each PDF is indexed into a local, inspectable evidence layer:
+Each source is indexed into a local, inspectable evidence layer:
 
-- PDF pages, text blocks, lines, and chunks
-- deterministic document structure tree
-- SQLite FTS5 text search
+- pages/slides, text blocks, lines, and chunks
+- a deterministic document structure tree
+- SQLite FTS5 text search (CJK-aware)
 - page and block bounding boxes
 - table and visual evidence
 - citation records with quote, page, and bbox metadata
 
-At question time, the document agent uses retrieval tools rather than a single opaque similarity lookup:
+At question time the agent uses retrieval tools rather than one opaque similarity lookup:
 
 ```text
 Question
@@ -102,146 +106,118 @@ Question
 -> answer with citations and evidence trace
 ```
 
-This makes retrieval cheap to run locally, independent from embedding model quality, and easier to audit. The goal is not to replace every vector-search use case; it is to optimize for single-document scholarly reading where structure, page context, and verifiable citations matter.
-
-On models that support native tool calling, this runs as a single agent loop: retrieval and answering share one growing context, so the agent stays aware of everything it has explored. Models without tool calling fall back to a rule-driven retrieval path, so weaker or local models keep working. The agent is also workspace-aware — it can see your whole indexed library, answer questions about it (for example "which of my papers is about X"), and route retrieval to the right document; for large libraries it discovers documents on demand instead of loading them all into the prompt.
+This is cheap to run locally, independent of embedding quality, and auditable. On models with native tool calling it runs as a single agent loop, so retrieval and answering share one growing context; models without tool calling fall back to a rule-driven path so weaker or local models keep working.
 
 ## Local Agent Providers (Codex / Claude Code)
 
-Lumenfolio can turn locally installed Codex and Claude Code CLIs into chat models. If you have already logged in from the terminal, Lumenfolio can detect them automatically and expose `Codex (local)` / `Claude Code (local)` in the model picker.
+Lumenfolio can turn locally installed Codex and Claude Code CLIs into chat models. If you are already signed in from the terminal, they appear in the model picker as `Codex (local)` / `Claude Code (local)`.
 
-This path is not another cloud API form. It connects your existing local agent subscription to the paper-reading workflow:
+- **No separate API key** — it uses the CLI you have already signed into.
+- **Auto-detection and connection test**, with install status, version and an end-to-end MCP check in Settings.
+- **Mode A: evidence-then-generate** — Lumenfolio retrieves evidence first, then asks the local agent to answer from it.
+- **Mode B: agentic MCP retrieval** — the local agent calls Lumenfolio's read-only MCP tools to search passages, open pages/sections, and inspect tables and visual evidence before answering.
+- **Live tool trace** in the chat activity stream.
+- **Scoped safety boundary** — the MCP server starts per turn on `127.0.0.1` with a random bearer token and exposes read-only tools.
 
-- **No separate API key**: use the locally signed-in Codex / Claude Code CLI instead of storing another model API key in Lumenfolio.
-- **Auto-detection and connection test**: Settings shows install status, version, install links, and an end-to-end MCP connection test.
-- **Mode A: evidence-then-generate**: Lumenfolio retrieves page / bbox / quote evidence first, then asks the local agent to generate the answer from that evidence.
-- **Mode B: agentic MCP retrieval**: on an indexed reader document, local Codex / Claude can call Lumenfolio's read-only MCP tools to search passages, open pages / sections, inspect tables, and inspect visual evidence before answering.
-- **Live tool trace**: Codex tool calls appear in the chat activity stream as steps such as "Searching the document", "Reading pages", and "Inspecting figures".
-- **Richer conversation memory**: the local-agent path can feed much more prior Q&A context, which is useful for long paper-reading sessions and follow-up questions.
-- **Visual evidence for agents**: figure, table, and page crops can be returned through MCP results so vision-capable agents can inspect the actual image evidence.
-- **Scoped safety boundary**: the MCP server is started per turn on `127.0.0.1`, uses a random bearer token, exposes read-only tools, and is scoped to document evidence retrieval.
+## Knowledge API for External Tools
 
-In practice, Lumenfolio exposes its local PDF evidence layer to your local agent, so Codex / Claude Code can read a paper more like it reads a codebase: by stepping through structure, evidence, figures, tables, and context.
+Your library does not have to be reachable only from inside this app. Turn on the
+**Knowledge API** in Settings and Lumenfolio runs a local, read-only MCP endpoint
+that any MCP client — Claude Code, Codex, your own harness — can query.
+
+```bash
+claude mcp add --transport http lumenfolio http://127.0.0.1:37650/mcp \
+  --header "Authorization: Bearer <token>"
+```
+
+Settings has one-click commands for Claude Code and Codex with the token filled
+in, so connecting is a copy and a paste.
+
+The external client gets the same retrieval tools the in-app agent uses:
+`list_sources` to see what the library holds, `search_library_knowledge` to find
+sources by topic, then `search_chunks`, `open_pages`, `read_sheet`,
+`inspect_tables` and the rest to read one — all returning quotes with their
+source, page and bounding box.
+
+Two differences from the in-app path, both deliberate:
+
+- **An unknown source id is an error, not a substitution.** In-app, a model that
+  invents an id gets the open document, which is the right degradation mid-turn.
+  A program that names a source must be told it does not exist, rather than
+  handed a different one's text and no way to notice.
+- **Web tools are off.** An external harness has its own network access;
+  proxying its requests would lend it this app's proxy and API keys as an egress
+  path.
+
+**The boundary this crosses.** It is off by default. While on, it binds loopback
+only and never listens on the network — but any process on your machine holding
+the token can read your entire knowledge base without going through the app.
+The token can be rotated at any time, which restarts the endpoint and cuts off
+anything still using the old one. It is read-only: nothing reachable through it
+can create, edit or delete.
 
 ## Multimodal Chat
 
-Lumenfolio chat can handle image questions, not only text questions. Paste or attach a screenshot, figure, table, diagram, equation crop, or UI image into the composer, then ask a vision-capable model to explain it in the context of your current reading session.
-
-This is useful when a paper's key idea lives in a figure rather than a paragraph: you can paste the image, ask what the architecture means, compare it with the surrounding PDF evidence, and keep the discussion in the same chat where citations, notes, and agent traces already live.
-
-![Lumenfolio multimodal image question composer](./docs/assets/lumenfolio-multimodal-image-composer.png)
-
-![Lumenfolio multimodal image answer](./docs/assets/lumenfolio-multimodal-image-answer.png)
+Paste or attach a screenshot, figure, table, diagram or equation crop and ask a vision-capable model about it in the context of your current session.
 
 ## Agent Sessions
 
-The agent area is an independent multi-session workspace, not a chat box bolted onto one PDF. Sessions are decoupled from documents:
+The agent area is an independent multi-session workspace, not a chat box bolted onto one file.
 
-- Open multiple independent sessions and switch between them with tabs.
-- A session isn't bound to a single PDF — set or change its focus document, and pull in other papers with `@`.
+- Open multiple sessions and switch with tabs.
+- A session is not bound to one source — set or change its focus, and pull in others with `@`.
 - Conversation memory is per session, so each line of inquiry keeps its own context.
-- Notes are available as a floating drawer alongside any session.
-
-Document switching for the reader is driven by the left sidebar; the reader follows whichever document you select.
-
-## Cross-Document Chat (@-mention)
-
-Reading rarely stays inside a single paper. Lumenfolio lets you pull other indexed papers into the current chat by typing `@` in the composer.
-
-![Lumenfolio cross-document @-mention chat](./resources/screenshot/s_1.png)
-
-- Type `@` to open the paper picker, then search by title and pick a paper to reference.
-- Mention up to 4 other papers in a single question; each mention becomes a chip you can remove.
-- The agent retrieves evidence from the mentioned papers alongside the current one, so answers can compare methods, contrast results, and cite across documents.
-- Citations stay grounded: each cited passage still carries its source document, page, and bbox, so you can jump straight back to the exact source location.
-
-This keeps comparison and synthesis inside the same evidence-grounded loop instead of forcing you to copy text between separate chats.
-
-## Visual Evidence and TSR
-
-Academic PDFs often hide important evidence in figures, charts, and tables. Lumenfolio includes a visual evidence pipeline that identifies visual assets, renders table/figure crops, and keeps those assets available to the agent as source-grounded evidence.
-
-For tables, the runtime includes a Table Structure Recognition (TSR) path that can turn table regions into structured cells and searchable table facts when a local TSR model is configured. This is designed for questions that depend on rows, columns, metrics, and experiment results rather than surrounding prose alone.
-
-The release builds currently ship the visual/table evidence workflow. Local OCR for scanned/image-only PDFs is bundled on macOS Apple Silicon and Windows; the optional ONNX TSR model is not bundled by default yet.
-
-## Translation
-
-Lumenfolio supports both quick selection translation and document-level PDF translation.
-
-For full-document translation, Lumenfolio orchestrates a bundled PDFMathTranslate sidecar. The goal is to preserve academic PDF layout as much as possible, including formulas, figures, tables, double-column structure, pagination, and bilingual output.
-
-Reader workflows include:
-
-- selected-text translation while reading
-- page/document translation jobs with progress and cancellation
-- translated PDF and bilingual PDF outputs
-- original / translated / side-by-side reading modes
-- linked original and translated blocks for easier comparison
-
-## Notes
-
-Notes are evidence-anchored, not detached text snippets.
-
-Each note stores the selected quote, page number, normalized PDF bounding boxes, optional user commentary, and local timestamps. This lets Lumenfolio render persistent highlights, list notes by document, and jump back to the exact source location.
-
-The notes workflow is designed for paper reading:
-
-- highlight a passage from the PDF
-- add an optional Markdown note
-- keep the note in local SQLite
-- click a note to return to the original page and highlight
-- keep notes alongside chat and translation, not in a separate app
 
 ## Knowledge Precipitation and Cross-Document Graph
 
-Lumenfolio turns a growing PDF library into a connected knowledge base instead of a folder of isolated files.
+Lumenfolio turns a growing library into a connected knowledge base instead of a folder of isolated files.
 
-- **Knowledge precipitation** distills each document into a summary, entities, concepts, and keywords. It runs on two streams: a single sampled LLM pass after indexing, and a near-zero-cost conversation stream that reuses the structured outputs of each chat turn — both fully local and cached.
-- A reader-side **Knowledge tab** shows the current paper as a concept-bridge graph: the paper in the centre, its salient concepts around it, and related papers on the outer ring, with the shared concepts drawn as the bridge so "why related" is visible at a glance.
-- A full-screen **Knowledge Graph** view renders the whole library (concepts and documents) with communities, focus/ego mode, search, and structural insights (surprising connections, bridge documents, knowledge gaps).
-- Documents are linked by **shared concepts** and by **conversation co-citation** (papers the agent cited together in one answer), so relationships reflect both content and how you actually read.
+- **Knowledge precipitation** distills each source into a summary, entities, concepts and keywords — one sampled LLM pass after indexing, plus a near-zero-cost stream that reuses the structured output of each chat turn. Cached and local.
+- A **Knowledge tab** shows the current source as a concept-bridge graph: the source in the centre, its salient concepts around it, related sources on the outer ring, and the shared concepts drawn as the bridge.
+- A full-screen **Knowledge Graph** renders the whole library with communities, focus/ego mode, search, and structural insights (surprising connections, bridge documents, knowledge gaps).
+- Sources are linked by **shared concepts** and by **conversation co-citation** — documents the agent cited together in one answer — so relationships reflect both content and how you actually read.
 
-## Trending Papers
+## Visual Evidence, OCR and Tables
 
-An optional, local-first discovery feed of trending academic papers from Hugging Face.
+Important evidence often lives in figures, charts and tables rather than prose.
 
-- **Daily / Weekly / Monthly** tabs, each scoped to that period and ranked by upvotes.
-- One click adds a paper into a managed "Trending Papers" folder, where it is indexed and behaves like any other document (chat, notes, translation).
-- Nothing is fetched until you open the feed, and a PDF is downloaded only on an explicit "add".
+Lumenfolio identifies visual assets, renders crops, and keeps them available to the agent as source-grounded evidence. For tables, a Table Structure Recognition (TSR) path can turn table regions into structured cells and searchable table facts when a local TSR model is configured.
 
-## Context-Aware Agent Tools
+Release builds ship the visual/table evidence workflow. Local OCR for scanned/image-only PDFs is bundled on macOS Apple Silicon and Windows; the optional ONNX TSR model is not bundled by default yet.
 
-The agent is aware of what you are looking at and can reach beyond the focused PDF — from any view.
+## Translation
 
-- **`search_library_knowledge`**: search the whole library by topic/concept ("which of my papers are about X"), not just the current document.
-- **`list_trending_papers`**: answer questions about the trending list you are browsing ("which trending papers are about LLM training"), defaulting to the period you are viewing.
-- **`query_knowledge_graph`**: discover documents related to the focus paper and route retrieval across them.
+For PDFs, Lumenfolio supports both quick selection translation and document-level translation through a bundled PDFMathTranslate sidecar, aiming to preserve layout — formulas, figures, tables, double-column structure, pagination and bilingual output.
+
+- selected-text translation while reading
+- page/document translation jobs with progress and cancellation
+- translated and bilingual PDF outputs
+- original / translated / side-by-side reading modes
+
+## Trending Papers (optional)
+
+An optional, local-first discovery feed of trending papers from Hugging Face, with Daily/Weekly/Monthly scopes and one-click add into your library. Nothing is fetched until you open it, and a PDF is downloaded only on an explicit add. It is a side utility, not the centre of the app — turn it off in Settings and the entry disappears.
 
 ## Features
 
-- Three-pane reading workspace:
-  - left: workspace folders and the PDFs in each folder
-  - center: PDF reader, selection tools, translation controls
-  - right: independent agent sessions, evidence chain, agent trace, and a floating notes drawer
-- Independent multi-session agent workspace (sessions decoupled from documents)
-- Local PDF indexing into SQLite
-- Agentic Q&A with citations, single- or cross-document
-- Workspace-aware retrieval: the agent can see and answer about your whole indexed library, with on-demand discovery for large libraries
-- Native tool-calling agent loop for capable models, with a rule-driven fallback for weaker/local models
-- Local agent providers: auto-detect Codex / Claude Code CLI and use them as no-extra-API-key local chat models
-- Local-agent MCP mode: let Codex / Claude call Lumenfolio read-only tools for pages, sections, tables, and visual evidence
-- Multimodal chat: paste screenshots or images and ask a vision-capable model about figures, tables, diagrams, equations, or external screenshots
-- Cross-document chat: `@`-mention up to 4 other indexed papers in one question
-- Knowledge precipitation (summary, entities, concepts, keywords) per document, fully local
-- Cross-document knowledge graph: reader-side concept-bridge graph + full-screen library graph with communities and insights
-- Trending papers feed (Hugging Face) with Daily/Weekly/Monthly scopes, one-click add into the workspace
-- Context-aware agent tools: search the whole library by concept, query the trending list, and route across related documents
-- Evidence chain and foldable agent trace in chat
-- Provider-based chat and translation configuration, with per-model context window auto-detected from the provider (manual override available)
-- Visual/table-aware retrieval path with rendered crops and TSR-ready table evidence
-- Local OCR for scanned/image-only PDFs on macOS Apple Silicon and Windows
-- PDFMathTranslate-based sidecar for layout-aware translation
+- Knowledge base of mixed sources: PDF, Word, Excel, PowerPoint, web clips, Markdown and authored notes
+- Nestable collections with drag-and-drop filing and manual ordering
+- Library-wide agentic Q&A, with `@`-mention or drag-to-reference for specific sources
+- In-app Markdown editor with wikilinks, backlinks, math, autosave and title-first creation
+- Agent-assisted writing: read the current note and propose precise, reviewable edits
+- Notes mirrored to plain `.md` files; database snapshots with scheduled backup and restore
+- Vectorless agentic RAG over a local evidence layer, with citations that jump back to the source
+- CJK-aware full-text search
+- Native tool-calling agent loop for capable models, rule-driven fallback for weaker/local ones
+- Local agent providers: auto-detect Codex / Claude Code and use them without another API key
+- Local-agent MCP mode with read-only evidence tools and a live trace
+- Knowledge API: an optional local MCP endpoint so external harnesses can query your library, off by default and read-only
+- Multimodal chat for figures, tables, diagrams and screenshots
+- Knowledge precipitation and a cross-document knowledge graph
+- Visual/table-aware retrieval with rendered crops and TSR-ready table evidence
+- Local OCR for scanned PDFs (macOS Apple Silicon, Windows)
+- Layout-aware PDF translation via a PDFMathTranslate sidecar
+- Optional trending-papers discovery feed
 
 ## Architecture
 
@@ -252,45 +228,28 @@ Lumenfolio is a Tauri 2 + Vue 3 desktop app.
 - Frontend: Vue 3 + Vite
 - Desktop runtime: Tauri 2
 - Backend: Rust
-- Storage: SQLite in the local app data directory
+- Storage: SQLite in the local app data directory, plus `.md` note files in your chosen folder
 - PDF rendering: `pdfjs-dist`
+- Office preview: `docx-preview`, `exceljs`, `@aiden0z/pptx-renderer`
+- Note editor: Milkdown / Crepe
 - Translation sidecar: bundled PDFMathTranslate runtime
 
 Key paths:
 
 - `src/App.vue`: top-level app orchestration
-- `src/components/`: workspace, reader, chat, notes, and markdown UI
-- `src/components/pdf/selection/`: geometry-driven PDF text selection
-- `src/translationLinking.js`: original/translated block linking
+- `src/components/WorkspaceSidebar.vue`: collection tree, filing and ordering
+- `src/components/NoteEditor.vue`: Markdown editor, wikilinks, agent edit apply
+- `src/components/OfficeViewer.vue`: docx / xlsx / pptx preview and citation anchoring
 - `src-tauri/src/lib.rs`: Tauri command surface and runtime setup
+- `src-tauri/src/office.rs`: Office text, formula, notes and media extraction
+- `src-tauri/src/vault.rs`: Markdown mirror of notes
+- `src-tauri/src/backup.rs`: database snapshots and restore
+- `src-tauri/src/search_text.rs`: CJK-aware FTS indexing and query building
 - `src-tauri/src/runtime/rag/`: retrieval and evidence assembly
 - `src-tauri/src/runtime/agent/`: turn runner, policy gate, session memory, ledger, trace
-- `src-tauri/src/llm/agent_loop.rs`: unified native tool-calling agent loop
-- `src-tauri/src/local_agent.rs`: Codex / Claude Code CLI detection, invocation, and local-agent prompts
-- `src-tauri/src/local_agent/mcp_server.rs`: loopback MCP tool server for local agents
-- `src-tauri/src/pdf2zh_sidecar/`: PDF translation sidecar manager
-- `docs/`: product, architecture, and runtime plans
-
-## Current Scope
-
-Implemented today:
-
-- Workspace folder selection with one-level PDF discovery (subfolders are added separately)
-- Local PDF reading and indexing with SQLite persistence
-- Reader-side selection, highlighting, and translation flow
-- Independent multi-session agent workspace
-- Agentic retrieval loop with a native tool-calling path and rule-based fallback
-- Workspace-aware retrieval across the indexed library, with large-library on-demand discovery
-- Local Codex / Claude Code agent provider detection, model selection, connection testing, and persisted preference
-- Local-agent Mode A (retrieve then generate) and Mode B (multi-step retrieval through MCP tools)
-- Cross-document `@`-mention chat across multiple indexed papers
-- Per-model context window detection and override
-- Citation-aware answers with page/bbox jump support
-- Evidence chain and agent trace metadata in chat
-- Local notes with PDF anchors
-- Visual evidence indexing for figures, charts, images, and table regions
-- Scanned/image-only PDF OCR in macOS Apple Silicon and Windows release builds
-- PDFMathTranslate sidecar integration for document translation
+- `src-tauri/src/runtime/note_edit.rs`: precise note-edit matching
+- `src-tauri/src/local_agent/mcp_server.rs`: loopback MCP tool server, scoped per turn or library-wide
+- `src-tauri/src/knowledge_api.rs`: the resident knowledge API service and its settings
 
 ## Prerequisites
 
@@ -314,22 +273,6 @@ npm run dev
 
 ## Build & Verification
 
-Frontend build:
-
-```bash
-npm run build
-```
-
-Rust checks:
-
-```bash
-cd src-tauri
-cargo check
-cargo test
-```
-
-Suggested smoke sequence for most changes:
-
 ```bash
 npm run build
 cd src-tauri && cargo test
@@ -344,16 +287,19 @@ npm run check:prod-no-testids
 
 ## Trust, Data & Installation
 
-- Lumenfolio is local-first. PDF indexes, notes, chat history, and translation metadata are stored locally.
+- Lumenfolio is local-first. Indexes, notes, chat history and translation metadata are stored locally.
+- Notes are additionally written as plain `.md` files in the folder you choose, and the database can be snapshotted to a folder you choose.
 - API keys are currently stored locally; migration to the system keychain is planned.
-- If a cloud chat or translation provider is configured, selected text, questions, page context, or translation content may be sent to that provider.
-- If you choose a local Codex / Claude Code provider, questions, conversation memory, and retrieved PDF evidence are passed to that local CLI; the actual model request is handled by the CLI and its signed-in account/subscription.
-- macOS builds are currently ad-hoc signed. Developer ID signing and notarization are planned to reduce first-run friction.
+- If a cloud chat or translation provider is configured, selected text, questions, page context or translation content may be sent to that provider.
+- If you choose a local Codex / Claude Code provider, questions, conversation memory and retrieved evidence are passed to that local CLI; the model request is handled by the CLI and its signed-in account.
+- macOS builds are currently ad-hoc signed. Developer ID signing and notarization are planned.
 - Release assets include SHA-256 checksums plus license, notice, AGPL sidecar license, and PDFMathTranslate source archive.
 
 ## Acknowledgements
 
-- Thanks to [`PDFMathTranslate`](https://github.com/PDFMathTranslate/PDFMathTranslate) for its translation capabilities and related engineering inspiration.
+- [`PDFMathTranslate`](https://github.com/PDFMathTranslate/PDFMathTranslate) for its translation capabilities and engineering inspiration.
+- [`Milkdown`](https://milkdown.dev/) for the WYSIWYG Markdown editing experience.
+- [`pptx-renderer`](https://github.com/aiden0z/pptx-renderer) for browser-native PowerPoint rendering.
 
 ## License
 

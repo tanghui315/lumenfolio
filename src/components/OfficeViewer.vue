@@ -532,7 +532,7 @@ onBeforeUnmount(() => {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: var(--bg-base, var(--bg-panel));
+  background: var(--surface-1);
 }
 
 .office-action-error {
@@ -541,9 +541,9 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 10px;
   padding: 6px 14px;
-  background: rgba(224, 106, 106, 0.14);
-  border-bottom: 1px solid rgba(224, 106, 106, 0.3);
-  color: #ffb3b3;
+  background: var(--danger-tint);
+  border-bottom: 1px solid var(--danger-line);
+  color: var(--danger);
   font-size: 12px;
 }
 
@@ -559,12 +559,12 @@ onBeforeUnmount(() => {
 
 .office-status {
   padding: 24px;
-  color: var(--text-muted, var(--text-secondary));
+  color: var(--ink-3);
   font-size: 14px;
 }
 
 .office-error {
-  color: var(--danger, #e06a6a);
+  color: var(--danger);
 }
 
 .office-placeholder {
@@ -574,7 +574,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   gap: 8px;
-  color: var(--text-muted, var(--text-secondary));
+  color: var(--ink-3);
   padding: 24px;
   text-align: center;
 }
@@ -585,7 +585,7 @@ onBeforeUnmount(() => {
 
 .office-placeholder-title {
   font-size: 16px;
-  color: var(--text-primary);
+  color: var(--ink);
   margin: 0;
 }
 
@@ -636,24 +636,24 @@ onBeforeUnmount(() => {
    plus a one-shot pulse to catch the eye on arrival. */
 .office-docx-host :deep(.office-cite-hit),
 .office-pptx-host :deep(.office-cite-hit) {
-  background: rgba(240, 181, 74, 0.28);
-  border-radius: 3px;
-  box-shadow: 0 0 0 3px rgba(240, 181, 74, 0.28);
+  background: var(--warning-tint);
+  border-radius: var(--r-xs);
+  box-shadow: 0 0 0 3px var(--warning-tint);
 }
 
 .office-pptx-host :deep([data-slide-index].office-cite-hit) {
   background: transparent;
-  box-shadow: 0 0 0 3px rgba(240, 181, 74, 0.7), 0 8px 24px rgba(240, 181, 74, 0.2);
+  box-shadow: 0 0 0 3px var(--warning-line), 0 8px 24px var(--warning-tint);
 }
 
 .office-docx-host :deep(.office-cite-hit),
 .office-pptx-host :deep(.office-cite-hit) {
-  animation: office-cite-pulse 1.1s ease-out 1;
+  animation: office-cite-pulse 1.1s var(--ease) 1;
 }
 
 @keyframes office-cite-pulse {
   0% {
-    background: rgba(240, 181, 74, 0.55);
+    background: var(--warning);
   }
 }
 

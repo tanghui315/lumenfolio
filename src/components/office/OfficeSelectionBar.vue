@@ -221,10 +221,10 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 6px;
   padding: 5px 8px;
-  border-radius: 12px;
-  border: 1px solid rgba(148, 163, 184, 0.28);
-  background: rgba(24, 28, 34, 0.96);
-  box-shadow: 0 14px 28px rgba(15, 23, 42, 0.35);
+  border-radius: var(--r-lg);
+  border: 1px solid var(--line-strong);
+  background: var(--surface-float);
+  box-shadow: var(--shadow-overlay);
   backdrop-filter: blur(14px);
   white-space: nowrap;
 }
@@ -232,30 +232,30 @@ onBeforeUnmount(() => {
 .office-selection-loc {
   padding: 0 4px;
   font-size: 11px;
-  color: var(--text-muted);
+  color: var(--ink-3);
 }
 
 .office-selection-btn {
   height: 28px;
   padding: 0 10px;
   border: none;
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.06);
-  color: var(--text-primary);
+  border-radius: var(--r-md);
+  background: var(--surface-hover-strong);
+  color: var(--ink);
   font-size: 12px;
   cursor: pointer;
 }
 
 .office-selection-btn:hover {
-  background: rgba(255, 255, 255, 0.14);
+  background: var(--surface-active);
 }
 
 .office-selection-btn.primary {
-  background: rgba(106, 169, 255, 0.22);
-  color: #ffffff;
+  background: var(--accent);
+  color: var(--on-fill);
 }
 
 .office-selection-btn.primary:hover {
-  background: rgba(106, 169, 255, 0.34);
+  background: var(--accent-ink);
 }
 </style>

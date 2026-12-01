@@ -312,9 +312,9 @@ function triggerGenerate(saveAs) {
 .office-proposal-card {
   margin-top: 12px;
   padding: 12px;
-  border: 1px solid rgba(106, 169, 255, 0.32);
-  border-radius: 12px;
-  background: rgba(106, 169, 255, 0.07);
+  border: 1px solid var(--accent-line);
+  border-radius: var(--r-lg);
+  background: var(--accent-tint);
 }
 
 .office-proposal-head {
@@ -334,24 +334,24 @@ function triggerGenerate(saveAs) {
 
 .office-proposal-badge {
   padding: 2px 6px;
-  border-radius: 5px;
-  background: rgba(106, 169, 255, 0.2);
-  color: var(--accent);
+  border-radius: var(--r-xs);
+  background: var(--accent-tint);
+  color: var(--accent-ink);
   font-size: 11px;
-  font-weight: 700;
+  font-weight: var(--w-strong);
 }
 
 .office-proposal-title {
-  color: var(--text-primary);
+  color: var(--ink);
   font-size: 12.5px;
-  font-weight: 700;
+  font-weight: var(--w-strong);
 }
 
 .office-proposal-doc-link {
   border: none;
   padding: 0;
   background: transparent;
-  color: var(--accent);
+  color: var(--accent-ink);
   font-size: 12px;
   cursor: pointer;
   text-decoration: underline;
@@ -359,13 +359,13 @@ function triggerGenerate(saveAs) {
 
 .office-proposal-meta {
   flex: 0 0 auto;
-  color: var(--text-muted);
+  color: var(--ink-3);
   font-size: 11.5px;
 }
 
 .office-proposal-summary {
   margin: 6px 0 0;
-  color: var(--text-secondary);
+  color: var(--ink-2);
   font-size: 12.5px;
   line-height: 1.5;
 }
@@ -375,7 +375,7 @@ function triggerGenerate(saveAs) {
 }
 
 .office-proposal-details summary {
-  color: var(--text-secondary);
+  color: var(--ink-2);
   font-size: 12px;
   cursor: pointer;
 }
@@ -384,8 +384,8 @@ function triggerGenerate(saveAs) {
   margin-top: 8px;
   max-height: 220px;
   overflow: auto;
-  border-radius: 8px;
-  border: 1px solid var(--line-soft);
+  border-radius: var(--r-md);
+  border: 1px solid var(--line);
 }
 
 .office-diff-table {
@@ -397,29 +397,29 @@ function triggerGenerate(saveAs) {
 .office-diff-table th,
 .office-diff-table td {
   padding: 5px 8px;
-  border-bottom: 1px solid var(--line-soft);
+  border-bottom: 1px solid var(--line);
   text-align: left;
-  color: var(--text-secondary);
+  color: var(--ink-2);
 }
 
 .office-diff-table th {
-  background: rgba(0, 0, 0, 0.25);
-  color: var(--text-primary);
-  font-weight: 600;
+  background: var(--surface-inset);
+  color: var(--ink);
+  font-weight: var(--w-strong);
 }
 
 .office-diff-table td.mono {
-  font-family: 'SF Mono', Menlo, Monaco, monospace;
+  font-family: var(--font-mono);
 }
 
 .office-diff-table td.diff-old {
-  background: rgba(255, 102, 102, 0.1);
-  color: rgba(255, 179, 179, 0.95);
+  background: var(--danger-tint);
+  color: var(--danger);
 }
 
 .office-diff-table td.diff-new {
-  background: rgba(106, 220, 140, 0.1);
-  color: rgba(160, 230, 180, 0.95);
+  background: var(--success-tint);
+  color: var(--success);
 }
 
 .office-docx-hunks {
@@ -430,15 +430,15 @@ function triggerGenerate(saveAs) {
 }
 
 .office-docx-hunk {
-  border-radius: 8px;
+  border-radius: var(--r-md);
   overflow: hidden;
-  border: 1px solid var(--line-soft);
+  border: 1px solid var(--line);
 }
 
 .office-docx-hunk-head {
   padding: 4px 8px;
-  background: rgba(0, 0, 0, 0.22);
-  color: var(--text-muted);
+  background: var(--surface-inset);
+  color: var(--ink-3);
   font-size: 11px;
 }
 
@@ -448,7 +448,7 @@ function triggerGenerate(saveAs) {
   padding: 6px 9px;
   max-height: 150px;
   overflow: auto;
-  font-family: 'SF Mono', Menlo, Monaco, monospace;
+  font-family: var(--font-mono);
   font-size: 11.5px;
   line-height: 1.5;
   white-space: pre-wrap;
@@ -456,19 +456,19 @@ function triggerGenerate(saveAs) {
 }
 
 .office-diff-old-block {
-  background: rgba(255, 102, 102, 0.12);
-  color: rgba(255, 179, 179, 0.95);
+  background: var(--danger-tint);
+  color: var(--danger);
 }
 
 .office-diff-new-block {
-  background: rgba(106, 220, 140, 0.12);
-  color: rgba(160, 230, 180, 0.95);
+  background: var(--success-tint);
+  color: var(--success);
 }
 
 .office-diff-deleted {
   padding: 6px 9px;
-  background: rgba(255, 255, 255, 0.03);
-  color: var(--text-muted);
+  background: var(--surface-wash);
+  color: var(--ink-3);
   font-size: 11.5px;
 }
 
@@ -490,17 +490,17 @@ function triggerGenerate(saveAs) {
   flex-direction: column;
   gap: 4px;
   font-size: 11px;
-  color: var(--text-muted);
+  color: var(--ink-3);
 }
 
 .office-field input,
 .office-field select {
   height: 30px;
   padding: 0 8px;
-  border-radius: 7px;
-  border: 1px solid var(--line-soft);
-  background: var(--bg-panel);
-  color: var(--text-primary);
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--surface-field);
+  color: var(--ink);
   font-size: 12px;
   outline: none;
 }
@@ -526,21 +526,21 @@ function triggerGenerate(saveAs) {
   align-items: baseline;
   gap: 6px;
   font-size: 12px;
-  color: var(--text-secondary);
+  color: var(--ink-2);
 }
 
 .office-outline-badge {
   flex: 0 0 auto;
   padding: 1px 5px;
-  border-radius: 4px;
-  background: rgba(255, 255, 255, 0.07);
-  color: var(--text-muted);
+  border-radius: var(--r-xs);
+  background: var(--surface-hover-strong);
+  color: var(--ink-3);
   font-size: 10.5px;
 }
 
 .office-outline-label {
-  color: var(--text-primary);
-  font-weight: 500;
+  color: var(--ink);
+  font-weight: var(--w-medium);
 }
 
 .office-outline-detail {
@@ -548,12 +548,12 @@ function triggerGenerate(saveAs) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--text-muted);
+  color: var(--ink-3);
 }
 
 .office-proposal-error {
   margin: 8px 0 0;
-  color: #fca5a5;
+  color: var(--danger);
   font-size: 12px;
 }
 
@@ -567,21 +567,22 @@ function triggerGenerate(saveAs) {
 
 .office-proposal-btn {
   padding: 5px 12px;
-  border: 1px solid var(--line-soft);
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.06);
-  color: var(--text-primary);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-hover);
+  color: var(--ink);
   font-size: 12px;
   cursor: pointer;
 }
 
 .office-proposal-btn.primary {
-  border-color: rgba(106, 169, 255, 0.45);
-  background: rgba(106, 169, 255, 0.16);
+  border-color: var(--accent-line);
+  background: var(--accent-tint);
 }
 
 .office-proposal-btn.primary:hover:not(:disabled) {
-  background: rgba(106, 169, 255, 0.28);
+  border-color: var(--accent);
+  background: var(--accent-tint);
 }
 
 .office-proposal-btn:disabled {
@@ -591,12 +592,12 @@ function triggerGenerate(saveAs) {
 
 .office-proposal-status-done {
   font-size: 12px;
-  font-weight: 600;
-  color: #86efac;
+  font-weight: var(--w-strong);
+  color: var(--success);
 }
 
 .office-proposal-status-undone {
   font-size: 12px;
-  color: var(--text-muted);
+  color: var(--ink-3);
 }
 </style>

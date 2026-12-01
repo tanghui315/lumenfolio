@@ -1,22 +1,17 @@
+/* Every color, radius, duration and weight lives in tokens.css. This file is
+   only the app-wide element defaults that sit on top of them. */
+@import './tokens.css';
+
+/* color-scheme is not decoration: it decides how the platform paints native
+   <select> popups, form controls and the default scrollbar. It has to follow
+   the theme or a light window still drops a black menu. */
 :root {
   color-scheme: dark;
-  font-family:
-    'SF Pro Display',
-    'SF Pro Text',
-    'Segoe UI',
-    'PingFang SC',
-    'Hiragino Sans GB',
-    sans-serif;
-  --bg-app: #17181b;
-  --bg-sidebar: #2a2d31;
-  --bg-panel: #1d1f23;
-  --bg-elevated: #23262b;
-  --line-soft: #32363d;
-  --text-primary: #f3f4f6;
-  --text-secondary: #a1a8b3;
-  --text-muted: #7c8390;
-  --accent: #6aa9ff;
-  --accent-soft: rgba(106, 169, 255, 0.18);
+  font-family: var(--font-sans);
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
 }
 
 * {
@@ -28,11 +23,11 @@ body,
 #app {
   margin: 0;
   height: 100%;
-  background: var(--bg-app);
+  background: var(--surface-0);
 }
 
 body {
-  color: var(--text-primary);
+  color: var(--ink);
 }
 
 button,
@@ -41,14 +36,21 @@ select {
   font: inherit;
   /* color-scheme alone isn't enough for the native <option> popup on Windows
      (WebView2), especially when the <select> background is transparent — the
-     popup renders white. Pin explicit dark colors on the options so the dropdown
-     list is dark on every platform. */
+     popup renders white. Pin the scheme on the control too, and the `option`
+     rule below pins explicit colors, so the dropdown list matches on every
+     platform in both themes. */
   color-scheme: dark;
 }
 
+:root[data-theme='light'] button,
+:root[data-theme='light'] input,
+:root[data-theme='light'] select {
+  color-scheme: light;
+}
+
 option {
-  background-color: var(--bg-panel);
-  color: var(--text-primary);
+  background-color: var(--surface-1);
+  color: var(--ink);
 }
 
 /* ───────────────────────────── Scrollbars ─────────────────────────────
@@ -78,18 +80,18 @@ option {
 
 ::-webkit-scrollbar-thumb {
   border: 2px solid transparent;
-  border-radius: 999px;
-  background-color: rgba(255, 255, 255, 0.1);
+  border-radius: var(--r-pill);
+  background-color: var(--scrollbar-thumb);
   background-clip: padding-box;
 }
 
 :hover::-webkit-scrollbar-thumb,
 .is-scrolling::-webkit-scrollbar-thumb {
-  background-color: rgba(255, 255, 255, 0.22);
+  background-color: var(--scrollbar-thumb-hover);
   background-clip: padding-box;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background-color: rgba(255, 255, 255, 0.34);
+  background-color: var(--scrollbar-thumb-active);
   background-clip: padding-box;
 }
