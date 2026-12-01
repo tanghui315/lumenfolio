@@ -9,6 +9,46 @@ use crate::{
 };
 
 const TEXT_INDEX_STALE_HEARTBEAT_AFTER_SECS: i64 = 30 * 60;
+const MAX_INDEX_RERUNS: usize = 16;
+
+/// File metadata snapshot (`file_size`, `modified`) stored on `documents` for
+/// emitting updated file stats alongside `DocumentIndexEventOutput` in Wave 2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(dead_code)]
+pub(crate) struct DocumentFileMetadata {
+    pub file_size: Option<u64>,
+    pub modified: Option<u64>,
+}
+
+#[allow(dead_code)]
+pub(crate) fn load_document_file_metadata(
+    document_id: &str,
+    database: &AppDatabase,
+) -> DocumentFileMetadata {
+    let Ok(conn) = database.conn.lock() else {
+        return DocumentFileMetadata::default();
+    };
+    conn.query_row(
+        "SELECT file_size, modified FROM documents WHERE id = ?1 LIMIT 1",
+        params![document_id],
+        |row| {
+            let file_size = row
+                .get::<_, Option<i64>>(0)?
+                .and_then(|value| u64::try_from(value).ok());
+            let modified = row
+                .get::<_, Option<i64>>(1)?
+                .and_then(|value| u64::try_from(value).ok());
+            Ok(DocumentFileMetadata {
+                file_size,
+                modified,
+            })
+        },
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
 
 #[tauri::command]
 pub(crate) fn upsert_document_index(
@@ -601,12 +641,23 @@ pub(super) fn queue_text_index_job(
         .map_err(|err| format!("Failed to inspect text index job: {err}"))?;
     if let Some((status, is_stale)) = existing {
         if matches!(status.as_str(), "queued" | "running") && !is_stale {
+            tx.execute(
+                "UPDATE document_index_jobs
+                 SET needs_rerun = 1,
+                     updated_at = unixepoch()
+                 WHERE document_id = ?1 AND job_type = ?2",
+                params![document_id, TEXT_INDEX_JOB_TYPE],
+            )
+            .map_err(|err| format!("Failed to mark text index job for rerun: {err}"))?;
+            tx.commit()
+                .map_err(|err| format!("Failed to commit text index rerun mark: {err}"))?;
             return Ok(false);
         }
         if matches!(status.as_str(), "queued" | "running") {
             tx.execute(
                 "UPDATE document_index_jobs
                  SET status = 'failed',
+                     needs_rerun = 0,
                      error = 'No index heartbeat before completion; reindex can be retried',
                      updated_at = unixepoch(),
                      finished_at = unixepoch()
@@ -631,11 +682,12 @@ pub(super) fn queue_text_index_job(
     }
     tx.execute(
         "INSERT INTO document_index_jobs
-            (id, document_id, job_type, status, version, attempts, error, created_at, updated_at, started_at, finished_at)
-         VALUES (?1, ?2, ?3, 'queued', ?4, 0, '', unixepoch(), unixepoch(), 0, 0)
+            (id, document_id, job_type, status, version, attempts, needs_rerun, error, created_at, updated_at, started_at, finished_at)
+         VALUES (?1, ?2, ?3, 'queued', ?4, 0, 0, '', unixepoch(), unixepoch(), 0, 0)
          ON CONFLICT(document_id, job_type) DO UPDATE SET
            status = 'queued',
            version = excluded.version,
+           needs_rerun = 0,
            error = '',
            updated_at = unixepoch(),
            started_at = 0,
@@ -659,36 +711,62 @@ fn run_document_reindex_job(
     agent_sessions: &AgentSessionState,
     app: &tauri::AppHandle,
 ) -> Result<DocumentIndexResult, String> {
-    // Knowledge-base pivot (P0): dispatch indexing by source kind. PDF is the
-    // only ingestable type today; web / markdown / note / office ingestors plug
-    // in here in P2/P3. The `ContentIngestor` trait is deliberately deferred to
-    // P2 — the right interface only emerges once a real second ingestor exists
-    // (this PDF worker's pdfium/OCR/progress shape must not be locked in as the
-    // contract). For now this is the explicit dispatch seam.
-    let content_type = document_content_type(document_id, database)?;
-    // Knowledge-base pivot (P2): authored text sources (note / web clip /
-    // imported markdown|text) index straight from `documents.body_md` via a
-    // dedicated, geometry-free path — they have no PDF on disk and the
-    // PDF-centric block normalizer would mangle their zero-geometry blocks.
-    if is_text_source(&content_type) {
-        return run_text_document_reindex_job(document_id, database, agent_sessions, app);
+    for rerun in 0..=MAX_INDEX_RERUNS {
+        if rerun > 0 {
+            emit_reindex_progress_event(
+                app,
+                document_id,
+                5,
+                "rerun",
+                "Reindexing updated document",
+            );
+        }
+        let content_type = document_content_type(document_id, database)?;
+        let pass_result = if is_text_source(&content_type) {
+            run_text_document_reindex_job(document_id, database, agent_sessions, app)
+        } else if crate::office::is_office_source(&content_type) {
+            run_office_document_reindex_job(
+                document_id,
+                database,
+                agent_sessions,
+                app,
+                &content_type,
+            )
+        } else if content_type == "pdf" {
+            run_pdf_document_reindex_job(document_id, database, agent_sessions, app)
+        } else {
+            Err(format!(
+                "Indexing is not yet supported for content type '{content_type}'."
+            ))
+        };
+
+        match pass_result {
+            Ok(result) => {
+                if finish_or_rerun_text_index_job(document_id, database, rerun < MAX_INDEX_RERUNS)? {
+                    continue;
+                }
+                return Ok(result);
+            }
+            Err(err) => {
+                if rerun < MAX_INDEX_RERUNS
+                    && consume_text_index_needs_rerun(document_id, database)?
+                {
+                    continue;
+                }
+                mark_text_index_job_failed(document_id, database, &err)?;
+                return Err(err);
+            }
+        }
     }
-    // Knowledge-base pivot (P3): Office files index from disk via the text
-    // extractor, then through the shared block-index path (no PDF geometry).
-    if crate::office::is_office_source(&content_type) {
-        return run_office_document_reindex_job(
-            document_id,
-            database,
-            agent_sessions,
-            app,
-            &content_type,
-        );
-    }
-    if content_type != "pdf" {
-        return Err(format!(
-            "Indexing is not yet supported for content type '{content_type}'."
-        ));
-    }
+    unreachable!("loop always returns on MAX_INDEX_RERUNS")
+}
+
+fn run_pdf_document_reindex_job(
+    document_id: &str,
+    database: &AppDatabase,
+    agent_sessions: &AgentSessionState,
+    app: &tauri::AppHandle,
+) -> Result<DocumentIndexResult, String> {
     emit_reindex_progress(
         app,
         database,
@@ -845,47 +923,36 @@ fn run_document_reindex_job(
             );
         });
     if result.is_ok() {
-        // Reindexing invalidates cached working memory for this document's
-        // default (per-document) session. Memory is keyed by session id now, so
-        // target the deterministic migrated session key; multi-document sessions
-        // refresh on the next ask via fresh retrieval.
-        agent_sessions.clear_session(&crate::migrated_session_id(document_id));
+        invalidate_agent_sessions_for_document(document_id, database, agent_sessions);
     }
 
-    match result {
-        Ok(result) => {
-            append_reindex_stage(
-                app,
-                document_id,
-                "upsert_done",
-                serde_json::json!({
-                    "pageCount": result.page_count,
-                    "indexVersion": result.index_version,
-                    "treeReady": result.tree_ready,
-                }),
-            );
-            emit_reindex_progress(
-                app,
-                database,
-                document_id,
-                97,
-                "finalizing",
-                "Finalizing index",
-            );
-            mark_text_index_job_succeeded(document_id, database)?;
-            append_reindex_stage(
-                app,
-                document_id,
-                "mark_succeeded_done",
-                serde_json::json!({}),
-            );
-            Ok(result)
-        }
-        Err(err) => {
-            mark_text_index_job_failed(document_id, database, &err)?;
-            Err(err)
-        }
+    if let Ok(ref result) = result {
+        append_reindex_stage(
+            app,
+            document_id,
+            "upsert_done",
+            serde_json::json!({
+                "pageCount": result.page_count,
+                "indexVersion": result.index_version,
+                "treeReady": result.tree_ready,
+            }),
+        );
+        emit_reindex_progress(
+            app,
+            database,
+            document_id,
+            97,
+            "finalizing",
+            "Finalizing index",
+        );
+        append_reindex_stage(
+            app,
+            document_id,
+            "mark_succeeded_done",
+            serde_json::json!({}),
+        );
     }
+    result
 }
 
 fn append_reindex_stage(
@@ -1105,26 +1172,17 @@ fn run_text_document_reindex_job(
     emit_reindex_progress(app, database, document_id, 40, "chunk", "Chunking note");
     let result = upsert_text_document_index(document_id, &body_md, database);
     if result.is_ok() {
-        agent_sessions.clear_session(&crate::migrated_session_id(document_id));
+        invalidate_agent_sessions_for_document(document_id, database, agent_sessions);
+        emit_reindex_progress(
+            app,
+            database,
+            document_id,
+            97,
+            "finalizing",
+            "Finalizing index",
+        );
     }
-    match result {
-        Ok(result) => {
-            emit_reindex_progress(
-                app,
-                database,
-                document_id,
-                97,
-                "finalizing",
-                "Finalizing index",
-            );
-            mark_text_index_job_succeeded(document_id, database)?;
-            Ok(result)
-        }
-        Err(err) => {
-            mark_text_index_job_failed(document_id, database, &err)?;
-            Err(err)
-        }
-    }
+    result
 }
 
 /// Reindex an Office source (docx/xlsx/pptx): extract readable text from the
@@ -1170,25 +1228,86 @@ fn run_office_document_reindex_job(
         Ok(outcome)
     });
     if result.is_ok() {
-        agent_sessions.clear_session(&crate::migrated_session_id(document_id));
+        invalidate_agent_sessions_for_document(document_id, database, agent_sessions);
+        emit_reindex_progress(
+            app,
+            database,
+            document_id,
+            97,
+            "finalizing",
+            "Finalizing index",
+        );
     }
-    match result {
-        Ok(result) => {
-            emit_reindex_progress(
-                app,
-                database,
-                document_id,
-                97,
-                "finalizing",
-                "Finalizing index",
-            );
-            mark_text_index_job_succeeded(document_id, database)?;
-            Ok(result)
+    result
+}
+
+/// Invalidate ALL cached working-memory entries in `AgentSessionStore` whose
+/// session references `document_id` (both the legacy `migrated-<document_id>`
+/// key and every `chat_sessions` row where `focus_document_id` or
+/// `referenced_document_ids_json` names `document_id`, plus any matching
+/// `chat_turns` sessions).
+fn invalidate_agent_sessions_for_document(
+    document_id: &str,
+    database: &AppDatabase,
+    agent_sessions: &AgentSessionState,
+) {
+    agent_sessions.clear_session(&crate::migrated_session_id(document_id));
+    agent_sessions.clear_session(document_id);
+
+    let Ok(conn) = database.conn.lock() else {
+        return;
+    };
+    let mut session_ids = std::collections::HashSet::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, focus_document_id, referenced_document_ids_json
+         FROM chat_sessions",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        }) {
+            for row in rows.flatten() {
+                let (session_id, focus_doc_id, refs_json) = row;
+                let is_focus = focus_doc_id.as_deref() == Some(document_id);
+                let is_ref = serde_json::from_str::<Vec<String>>(&refs_json)
+                    .map(|ids| ids.iter().any(|id| id == document_id))
+                    .unwrap_or(false);
+                if is_focus || is_ref {
+                    session_ids.insert(session_id);
+                }
+            }
         }
-        Err(err) => {
-            mark_text_index_job_failed(document_id, database, &err)?;
-            Err(err)
+    }
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT DISTINCT session_id, referenced_document_ids_json, document_id
+         FROM chat_turns
+         WHERE session_id != ''",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        }) {
+            for row in rows.flatten() {
+                let (session_id, refs_json, turn_doc_id) = row;
+                let is_doc = turn_doc_id.as_deref() == Some(document_id);
+                let is_ref = serde_json::from_str::<Vec<String>>(&refs_json)
+                    .map(|ids| ids.iter().any(|id| id == document_id))
+                    .unwrap_or(false);
+                if is_doc || is_ref {
+                    session_ids.insert(session_id);
+                }
+            }
         }
+    }
+    drop(conn);
+    for session_id in session_ids {
+        agent_sessions.clear_session(&session_id);
     }
 }
 
@@ -1537,12 +1656,13 @@ fn mark_text_index_job_running(document_id: &str, database: &AppDatabase) -> Res
     }
     tx.execute(
         "INSERT INTO document_index_jobs
-            (id, document_id, job_type, status, version, attempts, error, created_at, updated_at, started_at, finished_at)
-         VALUES (?1, ?2, ?3, 'running', ?4, 1, '', unixepoch(), unixepoch(), unixepoch(), 0)
+            (id, document_id, job_type, status, version, attempts, needs_rerun, error, created_at, updated_at, started_at, finished_at)
+         VALUES (?1, ?2, ?3, 'running', ?4, 1, 0, '', unixepoch(), unixepoch(), unixepoch(), 0)
          ON CONFLICT(document_id, job_type) DO UPDATE SET
            status = 'running',
            version = excluded.version,
            attempts = attempts + 1,
+           needs_rerun = 0,
            error = '',
            updated_at = unixepoch(),
            started_at = unixepoch(),
@@ -1559,15 +1679,60 @@ fn mark_text_index_job_running(document_id: &str, database: &AppDatabase) -> Res
         .map_err(|err| format!("Failed to commit text index running state: {err}"))
 }
 
-fn mark_text_index_job_succeeded(document_id: &str, database: &AppDatabase) -> Result<(), String> {
-    let conn = database
+/// Atomically check whether `queue_text_index_job` marked `needs_rerun = 1`
+/// while this reindex pass was running. When `allow_rerun` is true and
+/// `needs_rerun != 0`, clears `needs_rerun = 0` and keeps `status = 'running'`,
+/// returning `Ok(true)` so the worker loops. Otherwise (including when the
+/// rerun cap is reached) finalizes `status = 'succeeded'` and clears
+/// `needs_rerun = 0`, returning `Ok(false)` so the job always reaches a
+/// terminal state.
+fn finish_or_rerun_text_index_job(
+    document_id: &str,
+    database: &AppDatabase,
+    allow_rerun: bool,
+) -> Result<bool, String> {
+    let mut conn = database
         .conn
         .lock()
         .map_err(|_| "SQLite lock was poisoned".to_string())?;
-    conn.execute(
+    let tx = conn
+        .transaction()
+        .map_err(|err| format!("Failed to start text index finalize transaction: {err}"))?;
+    let needs_rerun = tx
+        .query_row(
+            "SELECT needs_rerun
+             FROM document_index_jobs
+             WHERE document_id = ?1 AND job_type = ?2",
+            params![document_id, TEXT_INDEX_JOB_TYPE],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(|err| format!("Failed to inspect text index rerun flag: {err}"))?
+        .unwrap_or(0)
+        != 0;
+    if allow_rerun && needs_rerun {
+        tx.execute(
+            "UPDATE document_index_jobs
+             SET needs_rerun = 0,
+                 updated_at = unixepoch()
+             WHERE document_id = ?1 AND job_type = ?2",
+            params![document_id, TEXT_INDEX_JOB_TYPE],
+        )
+        .map_err(|err| format!("Failed to reset text index rerun flag: {err}"))?;
+        tx.commit()
+            .map_err(|err| format!("Failed to commit text index rerun reset: {err}"))?;
+        return Ok(true);
+    }
+    if needs_rerun && !allow_rerun {
+        log::warn!(
+            "document_index reached MAX_INDEX_RERUNS ({MAX_INDEX_RERUNS}) for {document_id}; finalizing terminal state"
+        );
+    }
+    tx.execute(
         "UPDATE document_index_jobs
          SET status = 'succeeded',
              version = ?3,
+             needs_rerun = 0,
              error = '',
              updated_at = unixepoch(),
              finished_at = unixepoch()
@@ -1575,7 +1740,49 @@ fn mark_text_index_job_succeeded(document_id: &str, database: &AppDatabase) -> R
         params![document_id, TEXT_INDEX_JOB_TYPE, CURRENT_INDEX_VERSION],
     )
     .map_err(|err| format!("Failed to mark text index job succeeded: {err}"))?;
-    Ok(())
+    tx.commit()
+        .map_err(|err| format!("Failed to commit text index succeeded state: {err}"))?;
+    Ok(false)
+}
+
+/// If a concurrent save queued a rerun while the previous pass failed (e.g. an
+/// atomic swap was transiently mid-flight), consume `needs_rerun` and retry.
+fn consume_text_index_needs_rerun(
+    document_id: &str,
+    database: &AppDatabase,
+) -> Result<bool, String> {
+    let mut conn = database
+        .conn
+        .lock()
+        .map_err(|_| "SQLite lock was poisoned".to_string())?;
+    let tx = conn
+        .transaction()
+        .map_err(|err| format!("Failed to inspect text index rerun on error: {err}"))?;
+    let needs_rerun = tx
+        .query_row(
+            "SELECT needs_rerun
+             FROM document_index_jobs
+             WHERE document_id = ?1 AND job_type = ?2",
+            params![document_id, TEXT_INDEX_JOB_TYPE],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(|err| format!("Failed to inspect text index rerun flag: {err}"))?
+        .unwrap_or(0)
+        != 0;
+    if needs_rerun {
+        tx.execute(
+            "UPDATE document_index_jobs
+             SET needs_rerun = 0,
+                 updated_at = unixepoch()
+             WHERE document_id = ?1 AND job_type = ?2",
+            params![document_id, TEXT_INDEX_JOB_TYPE],
+        )
+        .map_err(|err| format!("Failed to clear text index rerun flag: {err}"))?;
+    }
+    tx.commit()
+        .map_err(|err| format!("Failed to commit text index rerun check: {err}"))?;
+    Ok(needs_rerun)
 }
 
 fn mark_text_index_job_heartbeat(document_id: &str, database: &AppDatabase) -> Result<(), String> {
@@ -1607,6 +1814,7 @@ fn mark_text_index_job_failed(
     conn.execute(
         "UPDATE document_index_jobs
          SET status = 'failed',
+             needs_rerun = 0,
              error = ?3,
              updated_at = unixepoch(),
              finished_at = unixepoch()
@@ -1769,7 +1977,8 @@ fn repair_document_index_from_cache_job(
     }
     tx.commit()
         .map_err(|err| format!("Failed to commit cached index repair: {err}"))?;
-    agent_sessions.clear_session(&crate::migrated_session_id(document_id));
+    drop(conn);
+    invalidate_agent_sessions_for_document(document_id, database, agent_sessions);
     Ok(DocumentIndexResult {
         page_count,
         index_version: CURRENT_INDEX_VERSION,
@@ -1885,6 +2094,7 @@ mod tests {
               status TEXT NOT NULL DEFAULT 'pending',
               version INTEGER NOT NULL DEFAULT 0,
               attempts INTEGER NOT NULL DEFAULT 0,
+              needs_rerun INTEGER NOT NULL DEFAULT 0,
               error TEXT NOT NULL DEFAULT '',
               created_at INTEGER NOT NULL,
               updated_at INTEGER NOT NULL,
@@ -2318,5 +2528,160 @@ mod tests {
         assert_eq!(status, "indexed");
         drop(conn);
         let _ = fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn queue_text_index_job_sets_needs_rerun_and_worker_consumes_loop() {
+        let database = text_index_queue_test_database("");
+
+        assert!(queue_text_index_job("doc", &database).expect("first queue"));
+        mark_text_index_job_running("doc", &database).expect("mark running");
+
+        // Concurrent save while running: returns false (doesn't spawn second worker)
+        // AND sets needs_rerun = 1 so the running worker will loop.
+        assert!(!queue_text_index_job("doc", &database).expect("concurrent queue"));
+        {
+            let conn = database.conn.lock().expect("lock");
+            let (status, needs_rerun): (String, i64) = conn
+                .query_row(
+                    "SELECT status, needs_rerun
+                     FROM document_index_jobs
+                     WHERE document_id = 'doc' AND job_type = ?1",
+                    params![TEXT_INDEX_JOB_TYPE],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("job state");
+            assert_eq!(status, "running");
+            assert_eq!(needs_rerun, 1);
+        }
+
+        // First finalize observes needs_rerun == 1, clears it, stays running, and requests loop.
+        assert!(finish_or_rerun_text_index_job("doc", &database, true).expect("first finalize"));
+        {
+            let conn = database.conn.lock().expect("lock");
+            let (status, needs_rerun): (String, i64) = conn
+                .query_row(
+                    "SELECT status, needs_rerun
+                     FROM document_index_jobs
+                     WHERE document_id = 'doc' AND job_type = ?1",
+                    params![TEXT_INDEX_JOB_TYPE],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("rerun job state");
+            assert_eq!(status, "running");
+            assert_eq!(needs_rerun, 0);
+        }
+
+        // Second pass runs and finishes with no further needs_rerun -> finalizes succeeded.
+        mark_text_index_job_running("doc", &database).expect("mark running pass 2");
+        assert!(!finish_or_rerun_text_index_job("doc", &database, true).expect("second finalize"));
+        {
+            let conn = database.conn.lock().expect("lock");
+            let (status, needs_rerun, attempts): (String, i64, i64) = conn
+                .query_row(
+                    "SELECT status, needs_rerun, attempts
+                     FROM document_index_jobs
+                     WHERE document_id = 'doc' AND job_type = ?1",
+                    params![TEXT_INDEX_JOB_TYPE],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .expect("succeeded job state");
+            assert_eq!(status, "succeeded");
+            assert_eq!(needs_rerun, 0);
+            assert_eq!(attempts, 2);
+        }
+
+        // At MAX_INDEX_RERUNS (allow_rerun = false), even if needs_rerun == 1,
+        // the job still reaches a terminal 'succeeded' state with needs_rerun = 0.
+        mark_text_index_job_running("doc", &database).expect("mark running pass 3");
+        assert!(!queue_text_index_job("doc", &database).expect("queue rerun"));
+        assert!(!finish_or_rerun_text_index_job("doc", &database, false).expect("cap finalize"));
+        {
+            let conn = database.conn.lock().expect("lock");
+            let (status, needs_rerun): (String, i64) = conn
+                .query_row(
+                    "SELECT status, needs_rerun
+                     FROM document_index_jobs
+                     WHERE document_id = 'doc' AND job_type = ?1",
+                    params![TEXT_INDEX_JOB_TYPE],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("capped terminal job state");
+            assert_eq!(status, "succeeded");
+            assert_eq!(needs_rerun, 0);
+        }
+    }
+
+    #[test]
+    fn invalidate_agent_sessions_clears_migrated_and_all_referencing_chat_sessions() {
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        conn.execute_batch(
+            "CREATE TABLE documents (
+               id TEXT PRIMARY KEY,
+               file_size INTEGER NOT NULL DEFAULT 0,
+               modified INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE chat_sessions (
+               id TEXT PRIMARY KEY,
+               focus_document_id TEXT,
+               referenced_document_ids_json TEXT NOT NULL DEFAULT '[]'
+             );
+             CREATE TABLE chat_turns (
+               id TEXT PRIMARY KEY,
+               document_id TEXT,
+               referenced_document_ids_json TEXT NOT NULL DEFAULT '[]',
+               session_id TEXT NOT NULL DEFAULT ''
+             );
+             INSERT INTO documents (id, file_size, modified) VALUES ('doc-1', 4096, 1700000123);
+             INSERT INTO chat_sessions (id, focus_document_id, referenced_document_ids_json) VALUES
+               ('sess-focus', 'doc-1', '[]'),
+               ('sess-ref', 'doc-other', '[\"doc-1\", \"doc-2\"]'),
+               ('sess-unrelated', 'doc-other', '[\"doc-10\"]');
+             INSERT INTO chat_turns (id, document_id, referenced_document_ids_json, session_id) VALUES
+               ('t-turn', 'doc-1', '[]', 'sess-turn');",
+        )
+        .expect("schema");
+        let database = AppDatabase {
+            conn: Mutex::new(conn),
+        };
+        let sessions = AgentSessionState::default();
+        for sid in [
+            crate::migrated_session_id("doc-1"),
+            "sess-focus".to_string(),
+            "sess-ref".to_string(),
+            "sess-turn".to_string(),
+            "sess-unrelated".to_string(),
+        ] {
+            runtime::agent::record_restored_turn(
+                &sessions,
+                runtime::agent::RestoredTurnRecord {
+                    session_key: &sid,
+                    provider_id: None,
+                    question: "q",
+                    answer: "a",
+                    selected_text: None,
+                    citations: &[],
+                    tree_titles: Vec::new(),
+                },
+            );
+        }
+
+        invalidate_agent_sessions_for_document("doc-1", &database, &sessions);
+
+        assert!(sessions.snapshot(&crate::migrated_session_id("doc-1")).is_none());
+        assert!(sessions.snapshot("sess-focus").is_none());
+        assert!(sessions.snapshot("sess-ref").is_none());
+        assert!(sessions.snapshot("sess-turn").is_none());
+        // Prefix-similar 'doc-10' must not invalidate unrelated session.
+        assert!(sessions.snapshot("sess-unrelated").is_some());
+
+        let meta = load_document_file_metadata("doc-1", &database);
+        assert_eq!(
+            meta,
+            DocumentFileMetadata {
+                file_size: Some(4096),
+                modified: Some(1700000123),
+            }
+        );
     }
 }

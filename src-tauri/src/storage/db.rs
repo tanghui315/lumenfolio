@@ -1,6 +1,6 @@
 use std::{path::Path, time::Duration};
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 /// Shared pragmas for every connection to the database. `busy_timeout` is opt-in:
 /// the app connection deliberately leaves it at 0 (fail fast) so that a write which
@@ -342,6 +342,7 @@ fn migrate_database(conn: &Connection) -> Result<(), String> {
           status TEXT NOT NULL DEFAULT 'pending',
           version INTEGER NOT NULL DEFAULT 0,
           attempts INTEGER NOT NULL DEFAULT 0,
+          needs_rerun INTEGER NOT NULL DEFAULT 0,
           error TEXT NOT NULL DEFAULT '',
           created_at INTEGER NOT NULL,
           updated_at INTEGER NOT NULL,
@@ -691,9 +692,30 @@ fn migrate_database(conn: &Connection) -> Result<(), String> {
 
         CREATE INDEX IF NOT EXISTS idx_chat_sessions_updated
           ON chat_sessions(updated_at DESC);
+
+        CREATE TABLE IF NOT EXISTS office_proposal_states (
+          turn_id TEXT NOT NULL,
+          event_index INTEGER NOT NULL,
+          document_id TEXT,
+          status TEXT NOT NULL,
+          backup_id TEXT,
+          generated_doc_id TEXT,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (turn_id, event_index)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_office_proposal_states_document
+          ON office_proposal_states(document_id);
         ",
     )
     .map_err(|err| format!("Failed to migrate SQLite database: {err}"))?;
+
+    ensure_column(
+        conn,
+        "document_index_jobs",
+        "needs_rerun",
+        "ALTER TABLE document_index_jobs ADD COLUMN needs_rerun INTEGER NOT NULL DEFAULT 0",
+    )?;
 
     ensure_column(
         conn,
@@ -1460,6 +1482,179 @@ fn ensure_column(
     Ok(())
 }
 
+/// Persisted approval/execution state for an Office edit or deliverable proposal
+/// emitted in a chat turn (`office_proposal_states` table).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub(crate) struct OfficeProposalStateRecord {
+    pub turn_id: String,
+    pub event_index: i64,
+    pub document_id: Option<String>,
+    pub status: String,
+    pub backup_id: Option<String>,
+    pub generated_doc_id: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub(crate) struct UpsertOfficeProposalStateInput {
+    pub turn_id: String,
+    pub event_index: i64,
+    #[serde(default)]
+    pub document_id: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub backup_id: Option<String>,
+    #[serde(default)]
+    pub generated_doc_id: Option<String>,
+}
+
+fn clean_optional_field(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+}
+
+fn read_office_proposal_state_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<OfficeProposalStateRecord> {
+    Ok(OfficeProposalStateRecord {
+        turn_id: row.get(0)?,
+        event_index: row.get(1)?,
+        document_id: row.get(2)?,
+        status: row.get(3)?,
+        backup_id: row.get(4)?,
+        generated_doc_id: row.get(5)?,
+        updated_at: row.get(6)?,
+    })
+}
+
+/// Load persisted proposal states for the given turn ids, ordered by turn and event index.
+#[allow(dead_code)]
+pub(crate) fn load_office_proposal_states(
+    conn: &Connection,
+    turn_ids: &[String],
+) -> Result<Vec<OfficeProposalStateRecord>, String> {
+    let cleaned: Vec<String> = turn_ids
+        .iter()
+        .map(|id| id.trim())
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .collect();
+    if cleaned.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut records = Vec::new();
+    for chunk in cleaned.chunks(500) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT turn_id, event_index, document_id, status, backup_id, generated_doc_id, updated_at
+             FROM office_proposal_states
+             WHERE turn_id IN ({placeholders})
+             ORDER BY turn_id ASC, event_index ASC"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|err| format!("Failed to prepare office proposal states query: {err}"))?;
+        let params = rusqlite::params_from_iter(chunk.iter());
+        let rows = stmt
+            .query_map(params, read_office_proposal_state_row)
+            .map_err(|err| format!("Failed to load office proposal states: {err}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("Failed to read office proposal states: {err}"))?;
+        records.extend(rows);
+    }
+    Ok(records)
+}
+
+/// Load all persisted proposal states belonging to turns in `session_id`.
+#[allow(dead_code)]
+pub(crate) fn load_office_proposal_states_for_session(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Vec<OfficeProposalStateRecord>, String> {
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT ops.turn_id, ops.event_index, ops.document_id, ops.status,
+                    ops.backup_id, ops.generated_doc_id, ops.updated_at
+             FROM office_proposal_states ops
+             JOIN chat_turns ct ON ct.id = ops.turn_id
+             WHERE ct.session_id = ?1
+             ORDER BY ops.turn_id ASC, ops.event_index ASC",
+        )
+        .map_err(|err| format!("Failed to prepare session proposal states query: {err}"))?;
+    let rows = stmt
+        .query_map(params![session_id], read_office_proposal_state_row)
+        .map_err(|err| format!("Failed to load session proposal states: {err}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("Failed to read session proposal states: {err}"))?;
+    Ok(rows)
+}
+
+/// Insert or update the persisted state of an Office edit or deliverable proposal.
+#[allow(dead_code)]
+pub(crate) fn upsert_office_proposal_state(
+    conn: &Connection,
+    input: &UpsertOfficeProposalStateInput,
+) -> Result<OfficeProposalStateRecord, String> {
+    let turn_id = input.turn_id.trim();
+    if turn_id.is_empty() {
+        return Err("turnId is required for office proposal state".to_string());
+    }
+    if input.event_index < 0 {
+        return Err("eventIndex must be non-negative".to_string());
+    }
+    let status = input.status.trim();
+    if status.is_empty() {
+        return Err("status is required for office proposal state".to_string());
+    }
+    let document_id = clean_optional_field(input.document_id.as_deref());
+    let backup_id = clean_optional_field(input.backup_id.as_deref());
+    let generated_doc_id = clean_optional_field(input.generated_doc_id.as_deref());
+
+    conn.execute(
+        "INSERT INTO office_proposal_states
+            (turn_id, event_index, document_id, status, backup_id, generated_doc_id, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch())
+         ON CONFLICT(turn_id, event_index) DO UPDATE SET
+           document_id = COALESCE(excluded.document_id, office_proposal_states.document_id),
+           status = excluded.status,
+           backup_id = excluded.backup_id,
+           generated_doc_id = COALESCE(excluded.generated_doc_id, office_proposal_states.generated_doc_id),
+           updated_at = unixepoch()",
+        params![
+            turn_id,
+            input.event_index,
+            document_id,
+            status,
+            backup_id,
+            generated_doc_id,
+        ],
+    )
+    .map_err(|err| format!("Failed to upsert office proposal state: {err}"))?;
+
+    conn.query_row(
+        "SELECT turn_id, event_index, document_id, status, backup_id, generated_doc_id, updated_at
+         FROM office_proposal_states
+         WHERE turn_id = ?1 AND event_index = ?2",
+        params![turn_id, input.event_index],
+        read_office_proposal_state_row,
+    )
+    .optional()
+    .map_err(|err| format!("Failed to read back office proposal state: {err}"))?
+    .ok_or_else(|| "Office proposal state missing after upsert".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use crate::CURRENT_INDEX_VERSION;
@@ -2005,5 +2200,138 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM collections", [], |row| row.get(0))
             .expect("collection count");
         assert_eq!(collection_count, 0, "deleted collection stays deleted");
+    }
+
+    #[test]
+    fn migrate_database_adds_needs_rerun_to_legacy_document_index_jobs() {
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        conn.execute_batch(
+            "CREATE TABLE document_index_jobs (
+               id TEXT PRIMARY KEY,
+               document_id TEXT NOT NULL,
+               job_type TEXT NOT NULL,
+               status TEXT NOT NULL DEFAULT 'pending',
+               version INTEGER NOT NULL DEFAULT 0,
+               attempts INTEGER NOT NULL DEFAULT 0,
+               error TEXT NOT NULL DEFAULT '',
+               created_at INTEGER NOT NULL,
+               updated_at INTEGER NOT NULL,
+               started_at INTEGER NOT NULL DEFAULT 0,
+               finished_at INTEGER NOT NULL DEFAULT 0,
+               UNIQUE(document_id, job_type)
+             );
+             INSERT INTO document_index_jobs
+               (id, document_id, job_type, status, version, attempts, error, created_at, updated_at)
+             VALUES ('j1', 'doc-1', 'text_pdf', 'running', 1, 1, '', 1, 1);",
+        )
+        .expect("legacy index job table");
+
+        migrate_database(&conn).expect("migrate");
+
+        assert!(table_has_column(&conn, "document_index_jobs", "needs_rerun"));
+        let needs_rerun: i64 = conn
+            .query_row(
+                "SELECT needs_rerun FROM document_index_jobs WHERE id = 'j1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read needs_rerun");
+        assert_eq!(needs_rerun, 0);
+    }
+
+    #[test]
+    fn office_proposal_states_crud_persists_and_updates() {
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        migrate_database(&conn).expect("migrate");
+
+        conn.execute(
+            "INSERT INTO chat_turns (id, document_id, session_id, user_message, assistant_answer, created_at, updated_at)
+             VALUES ('turn-1', NULL, 'sess-1', 'edit', 'proposal', 1, 1),
+                    ('turn-2', NULL, 'sess-2', 'other', 'other', 2, 2)",
+            [],
+        )
+        .expect("turns");
+
+        let applied = upsert_office_proposal_state(
+            &conn,
+            &UpsertOfficeProposalStateInput {
+                turn_id: "turn-1".to_string(),
+                event_index: 3,
+                document_id: Some("doc-xlsx".to_string()),
+                status: "applied".to_string(),
+                backup_id: Some("bk-123".to_string()),
+                generated_doc_id: None,
+            },
+        )
+        .expect("insert applied");
+        assert_eq!(applied.status, "applied");
+        assert_eq!(applied.backup_id.as_deref(), Some("bk-123"));
+        assert_eq!(applied.document_id.as_deref(), Some("doc-xlsx"));
+
+        let deliverable = upsert_office_proposal_state(
+            &conn,
+            &UpsertOfficeProposalStateInput {
+                turn_id: "turn-1".to_string(),
+                event_index: 5,
+                document_id: None,
+                status: "generated".to_string(),
+                backup_id: None,
+                generated_doc_id: Some("doc-gen-1".to_string()),
+            },
+        )
+        .expect("insert generated");
+        assert_eq!(deliverable.generated_doc_id.as_deref(), Some("doc-gen-1"));
+
+        // Mark turn-1 event 3 undone: document_id preserved, backup_id cleared.
+        let undone = upsert_office_proposal_state(
+            &conn,
+            &UpsertOfficeProposalStateInput {
+                turn_id: "turn-1".to_string(),
+                event_index: 3,
+                document_id: None,
+                status: "undone".to_string(),
+                backup_id: None,
+                generated_doc_id: None,
+            },
+        )
+        .expect("update undone");
+        assert_eq!(undone.status, "undone");
+        assert_eq!(undone.document_id.as_deref(), Some("doc-xlsx"));
+        assert_eq!(undone.backup_id, None);
+
+        let loaded = load_office_proposal_states(&conn, &["turn-1".to_string()])
+            .expect("load by turns");
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].event_index, 3);
+        assert_eq!(loaded[1].event_index, 5);
+
+        let session_loaded =
+            load_office_proposal_states_for_session(&conn, "sess-1").expect("load session");
+        assert_eq!(session_loaded, loaded);
+        assert!(load_office_proposal_states(&conn, &[]).expect("empty").is_empty());
+        assert!(upsert_office_proposal_state(
+            &conn,
+            &UpsertOfficeProposalStateInput {
+                turn_id: " ".to_string(),
+                event_index: 0,
+                document_id: None,
+                status: "applied".to_string(),
+                backup_id: None,
+                generated_doc_id: None,
+            },
+        )
+        .is_err());
+        assert!(upsert_office_proposal_state(
+            &conn,
+            &UpsertOfficeProposalStateInput {
+                turn_id: "turn-1".to_string(),
+                event_index: -1,
+                document_id: None,
+                status: "applied".to_string(),
+                backup_id: None,
+                generated_doc_id: None,
+            },
+        )
+        .is_err());
     }
 }

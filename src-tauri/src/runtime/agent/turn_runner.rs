@@ -334,6 +334,7 @@ where
             rag::RagToolCapabilities {
                 vision_enabled: false,
                 web_enabled: false,
+                proposals_enabled: false,
                 max_quote_chars: request.context_budget.max_quote_chars,
             },
         );
@@ -408,6 +409,7 @@ where
                 rag::RagToolCapabilities {
                     vision_enabled: false,
                     web_enabled: false,
+                    proposals_enabled: false,
                     max_quote_chars: request.context_budget.max_quote_chars,
                 },
             );

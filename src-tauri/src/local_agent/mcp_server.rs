@@ -77,8 +77,13 @@ impl ServerHandler for LumenfolioMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        let tools = rag::rag_tool_specs_for_capabilities(false, self.web_enabled)
-            .into_iter()
+        let tools = rag::rag_tool_specs_for_capabilities(RagToolCapabilities {
+            vision_enabled: false,
+            web_enabled: self.web_enabled,
+            proposals_enabled: false,
+            ..RagToolCapabilities::default()
+        })
+        .into_iter()
             .map(|spec| {
                 let schema = spec
                     .input_schema
@@ -118,6 +123,7 @@ impl ServerHandler for LumenfolioMcpServer {
                 RagToolCapabilities {
                     vision_enabled: false,
                     web_enabled: self.web_enabled,
+                    proposals_enabled: false,
                     max_quote_chars: MCP_MAX_QUOTE_CHARS,
                 },
             );
@@ -374,5 +380,23 @@ mod tests {
         assert!(VISUAL_TOOLS.contains(&"open_visual"));
         assert!(VISUAL_TOOLS.contains(&"resolve_visual_anchor"));
         assert!(!VISUAL_TOOLS.contains(&"search_chunks"));
+    }
+
+    #[test]
+    fn mcp_tool_catalog_never_exposes_proposal_tools() {
+        for web_enabled in [false, true] {
+            let names: Vec<&'static str> = rag::rag_tool_specs_for_capabilities(RagToolCapabilities {
+                vision_enabled: false,
+                web_enabled,
+                proposals_enabled: false,
+                ..RagToolCapabilities::default()
+            })
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect();
+            assert!(!names.iter().any(|name| name.starts_with("propose_")));
+            assert!(names.contains(&"read_sheet"));
+            assert!(names.contains(&"read_docx_paragraphs"));
+        }
     }
 }

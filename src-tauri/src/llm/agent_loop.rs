@@ -115,6 +115,7 @@ pub(crate) async fn run_unified_agent_loop(
     let rag_capabilities = runtime::rag::RagToolCapabilities {
         vision_enabled,
         web_enabled,
+        proposals_enabled: true,
         max_quote_chars: agent_run.retrieval_run.context_budget.max_quote_chars,
     };
     let tools = build_openai_tools(vision_enabled, web_enabled, ctx.library_is_large);
@@ -440,8 +441,13 @@ fn build_openai_tools(
     library_is_large: bool,
 ) -> Vec<serde_json::Value> {
     let mut tools: Vec<serde_json::Value> =
-        runtime::rag::rag_tool_specs_for_capabilities(vision_enabled, web_enabled)
-            .into_iter()
+        runtime::rag::rag_tool_specs_for_capabilities(runtime::rag::RagToolCapabilities {
+            vision_enabled,
+            web_enabled,
+            proposals_enabled: true,
+            ..Default::default()
+        })
+        .into_iter()
             // The unified loop runs the SYNCHRONOUS RAG executor, which only stubs
             // analyze_visual/analyze_page (they need the async multimodal provider
             // path). Don't advertise tools we can't fulfil — the model would call
@@ -681,9 +687,12 @@ fn build_initial_messages(
     let answer_language =
         llm::chat::answer_language_for_question(ctx.question, ctx.input.locale.as_deref());
     let system = format!(
-        "You are Lumenfolio, a careful academic PDF reading assistant. Answer in {answer_language}. \
-You can call retrieval tools to read the user's PDFs (search passages, open sections, open tables and pages, inspect the structure, recall prior chat). \
+        "You are Lumenfolio, a careful local-first research & document workspace assistant. Answer in {answer_language}. \
+You can call retrieval tools to read the user's PDFs, notes, and Office files (search passages, open sections/tables/pages, inspect structure, recall prior chat, or read structured sheets/Word paragraphs). \
 Call the tools you need to gather evidence, then write the answer. Use only evidence you retrieved or that is already provided below — do not invent facts. \
+For `.xlsx` spreadsheets: use `read_sheet` (with `sheet`, `startRow`, `maxRows` for large sheets) to read exact A1 cell coordinates and formulas, and use `propose_sheet_edit` to propose edits (`set_cell`, `add_sheet`, `rename_sheet`, `insert_rows`). \
+For `.docx` Word documents: call `read_docx_paragraphs` first to inspect 1-based `[P1]` indices and see which paragraphs are `editable` vs `readonly`, then use `propose_docx_edit` targeting only `editable` paragraphs with verbatim `oldText` (if a paragraph is `readonly`, tell the user to open in the system app or offer a new `.docx` deliverable). \
+For Office deliverables (`.xlsx`, `.docx`, `.pptx`): ALWAYS gather real evidence from the workspace/document first via retrieval tools, then call `propose_office_deliverable` with a structured `spec` and real citations — never fabricate metrics or claims. Proposal tools do NOT write to disk; tell the user they can review and apply/generate from the proposal card. \
 When the question is about the user's document library/workspace itself — which documents or papers they have, what is in the sidebar/list, which of their papers is about a topic — the 'Workspace documents' list below is authoritative: answer directly from it (list the relevant titles), no retrieval is needed. Use search_library_knowledge to find library papers by topic across ALL documents, and list_trending_papers for questions about the Hugging Face trending list the user is browsing. \
 Prefer the focus document; only pass another document's id as the `documentId` tool argument when the question genuinely needs cross-document evidence, and only use an id listed in 'Workspace documents'. \
 When you have enough evidence, stop calling tools and reply with a structured Markdown answer (a short direct answer first, then concise paragraphs or lists). Do not return JSON. The final answer must be plain Markdown prose only — never write tool-call syntax, function calls, or any `<|...|>` markup in the answer itself. If the evidence is insufficient, say so clearly and state what is missing."
@@ -768,6 +777,37 @@ fn render_tool_output(tool: &str, output: &runtime::rag::RagToolExecutionOutput)
         if let Some(error) = &output.tool_call.error {
             return format!("Tool {tool} failed: {error}");
         }
+        return format!("Tool {tool} failed.");
+    }
+    if matches!(
+        tool,
+        "propose_note_edit"
+            | "propose_sheet_edit"
+            | "propose_docx_edit"
+            | "propose_office_deliverable"
+    ) {
+        return render_proposal_tool_output(tool, output);
+    }
+    if matches!(tool, "read_sheet" | "read_docx_paragraphs" | "read_note_source") {
+        if output.citations.is_empty() {
+            return format!("Tool {tool} returned no content.");
+        }
+        let header = output
+            .citations
+            .first()
+            .and_then(|c| c.section_title.as_deref())
+            .map(|title| format!("Tool {tool} ({title}):\n"))
+            .unwrap_or_else(|| format!("Tool {tool} content:\n"));
+        // Structured Office/note readers slice cleanly upstream; do NOT truncate at
+        // 600 chars here or trailing sheet rows / paragraph flags are lost.
+        let body = output
+            .citations
+            .iter()
+            .map(|citation| citation.quote.trim())
+            .filter(|quote| !quote.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        return format!("{header}{body}");
     }
     if output.citations.is_empty() {
         if !output.tree_nodes.is_empty() {
@@ -803,6 +843,107 @@ fn render_tool_output(tool: &str, output: &runtime::rag::RagToolExecutionOutput)
         ));
     }
     rendered
+}
+
+fn render_proposal_tool_output(
+    tool: &str,
+    output: &runtime::rag::RagToolExecutionOutput,
+) -> String {
+    let input = &output.tool_call.input;
+    let doc_title = input
+        .get("documentTitle")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let summary = input
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match tool {
+        "propose_sheet_edit" => {
+            let ops = input
+                .get("resolvedOps")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .take(15)
+                        .map(|op| {
+                            let kind = op["op"].as_str().unwrap_or("op");
+                            match kind {
+                                "set_cell" => format!(
+                                    "- {}!{}: '{}' -> '{}'",
+                                    op["sheet"].as_str().unwrap_or(""),
+                                    op["cell"].as_str().unwrap_or(""),
+                                    op["beforeValue"].as_str().unwrap_or(""),
+                                    op["afterValue"].as_str().unwrap_or(""),
+                                ),
+                                "add_sheet" => {
+                                    format!("- add_sheet '{}'", op["name"].as_str().unwrap_or(""))
+                                }
+                                "rename_sheet" => format!(
+                                    "- rename_sheet '{}' -> '{}'",
+                                    op["from"].as_str().unwrap_or(""),
+                                    op["to"].as_str().unwrap_or(""),
+                                ),
+                                "insert_rows" => format!(
+                                    "- insert_rows in '{}' before row {} (count {})",
+                                    op["sheet"].as_str().unwrap_or(""),
+                                    op["beforeRow"].as_u64().unwrap_or(1),
+                                    op["count"].as_u64().unwrap_or(1),
+                                ),
+                                _ => format!("- {kind}"),
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            format!(
+                "Validated spreadsheet proposal for '{doc_title}'{} (awaiting user approval; NOT saved to disk yet):\n{ops}",
+                summary.map(|s| format!(" ({s})")).unwrap_or_default()
+            )
+        }
+        "propose_docx_edit" => {
+            let patches = input
+                .get("patches")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .take(15)
+                        .map(|patch| {
+                            format!(
+                                "- [P{}] '{}' -> '{}'",
+                                patch["paragraphIndex"].as_u64().unwrap_or(0),
+                                truncate_for_error(patch["oldText"].as_str().unwrap_or(""), 120),
+                                truncate_for_error(patch["newText"].as_str().unwrap_or(""), 120),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            format!(
+                "Validated Word document proposal for '{doc_title}'{} (awaiting user approval; NOT saved to disk yet):\n{patches}",
+                summary.map(|s| format!(" ({s})")).unwrap_or_default()
+            )
+        }
+        "propose_office_deliverable" => {
+            let format = input.get("format").and_then(|v| v.as_str()).unwrap_or("office");
+            let title = input
+                .get("suggestedTitle")
+                .and_then(|v| v.as_str())
+                .unwrap_or(doc_title);
+            format!(
+                "Validated .{format} deliverable proposal '{title}'{} — shown on the proposal card for the user to click Generate & Open or Save As (NOT written to disk yet).",
+                summary.map(|s| format!(" ({s})")).unwrap_or_default()
+            )
+        }
+        _ => output
+            .citations
+            .first()
+            .map(|c| c.quote.clone())
+            .unwrap_or_else(|| format!("Validated proposal from {tool} (awaiting user approval).")),
+    }
 }
 
 /// Send one streaming round: POST the request, then read the SSE stream — content
@@ -1010,6 +1151,10 @@ mod tests {
         }
         let names = tool_names(&tools);
         assert!(names.contains(&"search_chunks"));
+        assert!(names.contains(&"read_docx_paragraphs"));
+        assert!(names.contains(&"propose_sheet_edit"));
+        assert!(names.contains(&"propose_docx_edit"));
+        assert!(names.contains(&"propose_office_deliverable"));
         // Vision-only tools are excluded when vision is disabled.
         assert!(!names.contains(&"analyze_visual"));
         // Library discovery tools only appear for a large library.
@@ -1054,6 +1199,42 @@ mod tests {
         assert!(rendered.contains("p.4"));
         assert!(rendered.contains("Method"));
         assert!(rendered.contains("We propose X."));
+
+        // Structured Office readers must NOT truncate at 600 chars.
+        let long_sheet = format!("| # | A |\n|---|---|\n| 1 | {} |", "x".repeat(900));
+        let sheet_out = tool_output(
+            "read_sheet",
+            vec![citation(0, Some("Sheet1"), &long_sheet)],
+            Vec::new(),
+        );
+        let sheet_rendered = render_tool_output("read_sheet", &sheet_out);
+        assert!(sheet_rendered.contains(&"x".repeat(900)));
+
+        // Proposal tools render validated diff/deliverable summary.
+        let prop_out = runtime::rag::RagToolExecutionOutput {
+            citations: Vec::new(),
+            trace_candidates: Vec::new(),
+            tree_nodes: Vec::new(),
+            tool_call: runtime::rag::RetrievalTraceToolCall {
+                tool: "propose_sheet_edit".to_string(),
+                status: "ok".to_string(),
+                input: serde_json::json!({
+                    "documentTitle": "Budget.xlsx",
+                    "summary": "Update B7",
+                    "resolvedOps": [{
+                        "op": "set_cell",
+                        "sheet": "Summary",
+                        "cell": "B7",
+                        "beforeValue": "10",
+                        "afterValue": "20"
+                    }]
+                }),
+                result_count: 1,
+                error: None,
+            },
+        };
+        let prop_rendered = render_tool_output("propose_sheet_edit", &prop_out);
+        assert!(prop_rendered.contains("Summary!B7: '10' -> '20'"), "{prop_rendered}");
     }
 
     #[test]
